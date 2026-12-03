@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Package
+        run: |
+          mkdir dist
+          copy target\release\Wanderwall.exe dist\Wanderwall.exe
+          copy README.md dist\README.md
+          copy LICENSE dist\LICENSE
+          cd dist
+          tar -a -c -f Wanderwall-windows-x64.zip Wanderwall.exe README.md LICENSE
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/Wanderwall.exe
+            dist/Wanderwall-windows-x64.zip
+          generate_release_notes: false
+          body: |
+            - 自动按显示器布局适配壁纸分辨率，支持多显示器不同比例
+            - Unsplash 关键词搜索、排除关键词、内容过滤
+            - 托盘常驻、开机自启、同步锁屏
+            - MIT 许可证
+
+            Windows 10 / 11 均可使用，双击 Wanderwall.exe 即可运行。

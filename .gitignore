@@ -1,0 +1,18 @@
+# 编译产物
+/target/
+*.exe
+*.pdb
+*.ilk
+
+# 本地工具链（体积大，不入仓库）
+/.toolchain/
+
+# 运行时生成的配置与壁纸
+settings.json
+*.lnk
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
