@@ -225,37 +225,91 @@ fn find_main_window() -> Option<windows::Win32::Foundation::HWND> {
     unsafe { FindWindowW(None, &title).ok() }
 }
 
-/// 隐藏窗口：SW_HIDE。普通窗口隐藏后任务栏按钮自动消失，不需要改扩展样式。
+/// 窗口当前是否处于「已显示」状态（由 hide/show 维护，与 Win32 可见位解耦）。
+static WINDOW_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// 隐藏到托盘：不再用 SW_HIDE。
+/// SW_HIDE 会让 winit 的重绘请求失效，eframe 的事件循环退化成忙等（单核跑满）。
+/// 改为保持窗口可见、移出屏幕外，并加 TOOLWINDOW 样式使其不出现在任务栏和 Alt+Tab。
 pub fn hide_window() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+        SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW,
+    };
     let Some(hwnd) = find_main_window() else { return false };
+    let (_, _, width, height) = work_area();
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW.0 as isize);
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            -32000,
+            -32000,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
+    WINDOW_SHOWN.store(false, std::sync::atomic::Ordering::Release);
     set_background_priority(true);
     false
 }
 
 pub fn show_window() -> bool {
+    use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        SetForegroundWindow, ShowWindow, SW_MAXIMIZE, SW_SHOW,
+        AnimateWindow, GetWindowLongPtrW, GetWindowPlacement, IsWindowVisible,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, ShowWindow, GWL_EXSTYLE,
+        SW_HIDE, SW_MAXIMIZE, SW_SHOW, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+        AW_ACTIVATE, AW_BLEND,
     };
     let Some(hwnd) = find_main_window() else { return false };
+    let (left, top, width, height) = work_area();
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_TOOLWINDOW.0 as isize));
+
+        // 隐藏状态下先置为最大化并铺满工作区，随后一次性淡入，避免中间态跳变。
+        let mut place = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut place).is_ok() {
+            place.showCmd = SW_SHOWMAXIMIZED.0 as u32;
+            place.rcNormalPosition = RECT {
+                left,
+                top,
+                right: left + width as i32,
+                bottom: top + height as i32,
+            };
+            let _ = SetWindowPlacement(hwnd, &place);
+        }
+
+        // 淡入；失败（如系统关闭动画）时退回直接显示，保证窗口一定会出现。
+        let blended =
+            AnimateWindow(hwnd, 180, AW_BLEND | AW_ACTIVATE).is_ok() && IsWindowVisible(hwnd).as_bool();
+        if !blended {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        }
         let _ = SetForegroundWindow(hwnd);
     }
+    WINDOW_SHOWN.store(true, std::sync::atomic::Ordering::Release);
     set_background_priority(false);
     true
 }
 
 pub fn toggle_window() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-    match find_main_window() {
-        Some(hwnd) if unsafe { IsWindowVisible(hwnd).as_bool() } => hide_window(),
-        Some(_) => show_window(),
-        None => false,
+    if WINDOW_SHOWN.load(std::sync::atomic::Ordering::Acquire) {
+        hide_window()
+    } else {
+        show_window()
     }
 }
 
@@ -441,5 +495,12 @@ pub fn set_background_priority(background: bool) {
             &throttle as *const _ as *const std::ffi::c_void,
             std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
         );
+
+        // 进入后台时主动把工作集交还给系统，任务管理器的内存占用立即下降。
+        // 页面会被换到 pagefile，下次显示窗口时按需换入。
+        if background {
+            use windows::Win32::System::Threading::SetProcessWorkingSetSize;
+            let _ = SetProcessWorkingSetSize(process, usize::MAX, usize::MAX);
+        }
     }
 }
