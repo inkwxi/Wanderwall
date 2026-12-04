@@ -10,6 +10,8 @@ pub struct Photo {
     pub photographer: String,
     pub source: String,
     pub fallback: bool,
+    /// Unsplash 下载追踪端点（设为壁纸后需触发）；Picsum 模式为空。
+    pub download_location: String,
     /// 实际输出的像素尺寸（供界面展示「当前壁纸分辨率」）。
     pub width: u32,
     pub height: u32,
@@ -91,7 +93,7 @@ pub fn fetch(settings: &Settings) -> Result<Photo, String> {
         };
         picked_settings.resolution_parts()
     };
-    let (image_url, title, photographer, source, fallback, out_w, out_h) =
+    let (image_url, title, photographer, source, fallback, download_location, out_w, out_h) =
         if !settings.access_key.trim().is_empty() {
             let filter = if settings.content_filter { "high" } else { "low" };
             let mut api = format!(
@@ -174,12 +176,15 @@ pub fn fetch(settings: &Settings) -> Result<Photo, String> {
             let title = get_string(&json, "alt_description")
                 .or_else(|| get_string(&json, "description"))
                 .unwrap_or_else(|| "Unsplash 照片".into());
-            let source = json
-                .get("links")
+            let links = json.get("links");
+            let source = links
                 .and_then(|l| get_string(l, "html"))
                 .unwrap_or_else(|| "https://unsplash.com".into());
+            let download_location = links
+                .and_then(|l| get_string(l, "download_location"))
+                .unwrap_or_default();
 
-            (url, title, photographer, source, false, out_w, out_h)
+            (url, title, photographer, source, false, download_location, out_w, out_h)
         } else {
             let seed = format!("{:x}{:x}", std::process::id(), now_nanos());
             let (pw, ph) = if width > 5000 {
@@ -194,6 +199,7 @@ pub fn fetch(settings: &Settings) -> Result<Photo, String> {
                 "Picsum / Unsplash".to_string(),
                 "https://picsum.photos".to_string(),
                 true,
+                String::new(),
                 pw,
                 ph,
             )
@@ -221,13 +227,65 @@ pub fn fetch(settings: &Settings) -> Result<Photo, String> {
         photographer,
         source,
         fallback,
+        download_location,
         width: out_w,
         height: out_h,
     })
 }
 
+/// 触发 Unsplash 下载追踪端点（异步，不阻塞调用方）。
+/// 仅在照片真正被设为壁纸后调用；URL 必须原样使用（含 ixid 等 query 参数）。
+pub fn track_download(url: &str, access_key: &str) {
+    if url.is_empty() || access_key.trim().is_empty() {
+        return;
+    }
+    let url = url.to_string();
+    let auth = format!("Client-ID {}", access_key.trim());
+    std::thread::spawn(move || {
+        let _ = ureq::get(&url).set("Authorization", &auth).call();
+    });
+}
+
 pub fn load_image(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     image::load_from_memory(bytes).map_err(|e| format!("解码图片失败：{}", e))
+}
+
+/// 只保留最近 keep 张壁纸，删除更旧的 wanderwall-*.jpg。
+/// 当前与上一张永远保留，避免删掉正在使用的图片。
+pub fn cleanup_old(settings: &Settings) {
+    if !settings.keep_recent_enabled {
+        return;
+    }
+    let keep = settings.keep_recent_count;
+    if keep == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&settings.save_folder) else {
+        return;
+    };
+    let mut files: Vec<_> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("wanderwall-") && name.ends_with(".jpg")
+        })
+        .filter_map(|e| e.metadata().ok().map(|m| (e.path(), m.modified().ok())))
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    // 保留当前/上一张不参与删除。
+    let protected = [&settings.current_file, &settings.previous_file];
+    files.sort_by_key(|(_, t)| *t);
+    let excess = files.len() - keep;
+    for (path, _) in files.into_iter().take(excess) {
+        let s = path.to_string_lossy();
+        if protected.iter().any(|p| *p == s.as_ref()) {
+            continue;
+        }
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn now_nanos() -> u128 {

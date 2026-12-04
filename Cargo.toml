@@ -1,6 +1,6 @@
 [package]
 name = "wanderwall"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "随遇壁纸 Wanderwall — 自动更换桌面壁纸的小工具"
 license = "MIT"

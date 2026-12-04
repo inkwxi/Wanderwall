@@ -24,6 +24,10 @@ fn default_scale() -> f32 {
     1.0
 }
 
+fn default_50() -> usize {
+    50
+}
+
 /// 取 [0, len) 内的伪随机下标。
 ///
 pub fn random_index(len: usize) -> usize {
@@ -57,6 +61,9 @@ pub struct Settings {
     pub update_wallpaper: bool,
     pub notify: bool,
     pub interval_minutes: u64,
+    /// 暂停前使用的间隔，恢复时还原；0 表示没有记录。
+    #[serde(default)]
+    pub interval_before_pause: u64,
     pub search_terms: String,
     /// 搜索关键词是否生效；关闭或关键词为空时获取任意图片。
     #[serde(default = "default_true")]
@@ -92,6 +99,12 @@ pub struct Settings {
     pub last_photographer: String,
     #[serde(default)]
     pub last_source: String,
+    /// 是否只保留最近 N 张壁纸。
+    #[serde(default = "default_true")]
+    pub keep_recent_enabled: bool,
+    /// 保留的壁纸张数。
+    #[serde(default = "default_50")]
+    pub keep_recent_count: usize,
 }
 
 impl Default for Settings {
@@ -104,6 +117,7 @@ impl Default for Settings {
             update_wallpaper: true,
             notify: true,
             interval_minutes: 1440,
+            interval_before_pause: 0,
             search_terms: "nature,water,urban,sky,light,sea,star".into(),
             search_enabled: true,
             exclude_terms: String::new(),
@@ -123,6 +137,8 @@ impl Default for Settings {
             last_title: String::new(),
             last_photographer: String::new(),
             last_source: String::new(),
+            keep_recent_enabled: true,
+            keep_recent_count: 50,
         }
     }
 }
@@ -142,19 +158,40 @@ impl Settings {
             return Self::default();
         }
         match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(settings) => settings,
+                Err(_) => {
+                    // 解析失败时先把原文件留一份备份，避免后续 save() 直接覆盖掉密钥等配置。
+                    let backup = path.with_extension("json.bad");
+                    let _ = std::fs::copy(&path, &backup);
+                    Self::default()
+                }
+            },
             Err(_) => Self::default(),
         }
     }
 
-    pub fn save(&self) {
+    /// 原子写入：先写临时文件再 rename，避免崩溃时留下被截断的配置。
+    /// 返回是否成功，调用方可据此提示用户。
+    pub fn save(&self) -> bool {
         let path = config_path();
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if std::fs::create_dir_all(parent).is_err() {
+                return false;
+            }
         }
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, text);
+        let Ok(text) = serde_json::to_string_pretty(self) else {
+            return false;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_err() {
+            return false;
         }
+        // Windows 上 rename 不能覆盖已存在文件，需先删除目标。
+        if path.exists() && std::fs::remove_file(&path).is_err() {
+            return false;
+        }
+        std::fs::rename(&tmp, &path).is_ok()
     }
 
     pub fn active_resolutions(&self) -> Vec<String> {

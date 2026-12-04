@@ -5,8 +5,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icon.rc");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    if target_os != "windows" || target_env != "gnu" {
+    if target_os != "windows" {
         return;
     }
 
@@ -15,18 +14,34 @@ fn main() {
     let ico = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon.ico");
     println!("cargo:rerun-if-changed={}", ico.display());
 
-    let status = std::process::Command::new("windres")
-        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets"))
-        .arg("-i")
-        .arg("icon.rc")
-        .arg("-o")
-        .arg(&obj)
-        .arg("-O")
-        .arg("coff")
-        .status();
+    // GitHub Actions 的 windows runner 未把 windres 加入 PATH，尝试几个常见安装位置。
+    let candidates = [
+        "windres".to_string(),
+        "C:\\ProgramData\\chocolatey\\bin\\windres.exe".to_string(),
+        "C:\\msys64\\mingw64\\bin\\windres.exe".to_string(),
+        "C:\\mingw64\\bin\\windres.exe".to_string(),
+    ];
+    let mut status = None;
+    for tool in candidates {
+        if let Ok(s) = std::process::Command::new(&tool)
+            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets"))
+            .arg("-i")
+            .arg("icon.rc")
+            .arg("-o")
+            .arg(&obj)
+            .arg("-O")
+            .arg("coff")
+            .status()
+        {
+            if s.success() {
+                status = Some(s);
+                break;
+            }
+        }
+    }
 
     match status {
-        Ok(s) if s.success() => println!("cargo:rustc-link-arg={}", obj.display()),
-        _ => println!("cargo:warning=windres 未能编译图标资源，exe 文件图标将保持默认"),
+        Some(_) => println!("cargo:rustc-link-arg={}", obj.display()),
+        None => println!("cargo:warning=windres 未能编译图标资源，exe 文件图标将保持默认"),
     }
 }

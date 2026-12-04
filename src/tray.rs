@@ -1,6 +1,8 @@
 //! 系统托盘：图标、菜单与事件。
 //!
-//! 托盘事件在独立后台线程轮询并通过 channel 发送命令，
+//! 托盘图标、菜单与消息循环都在一个专用线程里创建和运行。
+//! 这样菜单文字更新（set_text）可以在收到命令的同一线程立即执行，
+//! 不再依赖 UI 线程的 eframe update —— 窗口隐藏或处于后台时也能即时反映状态。
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
@@ -18,10 +20,16 @@ pub enum TrayCommand {
     Quit,
 }
 
+/// 发给托盘专用线程的内部命令（可跨线程）。
+pub enum TrayControl {
+    SetPaused(bool),
+    SetStartup(bool),
+    Quit,
+}
+
+/// 托盘句柄。所有方法都是向专用线程发命令，可安全跨线程调用。
 pub struct Tray {
-    _icon: TrayIcon,
-    pause: MenuItem,
-    startup: MenuItem,
+    control: Sender<TrayControl>,
 }
 
 fn icon_from_png() -> Option<Icon> {
@@ -31,75 +39,93 @@ fn icon_from_png() -> Option<Icon> {
 }
 
 impl Tray {
-    /// 创建托盘图标，返回 (托盘句柄, 命令接收端)。
+    /// 创建托盘图标，返回 (句柄, 托盘命令接收端)。
+    /// 托盘图标、菜单与消息循环全部运行在专用线程上。
     pub fn new(paused: bool, startup: bool) -> Option<(Self, Receiver<TrayCommand>)> {
-        let icon = icon_from_png()?;
+        let (command_tx, command_rx) = channel::<TrayCommand>();
+        let (control_tx, control_rx) = channel::<TrayControl>();
 
-        let show = MenuItem::new("显示 / 隐藏窗口", true, None);
-        let next = MenuItem::new("换一张壁纸", true, None);
-        let pause = MenuItem::new(if paused { "继续自动更换" } else { "暂停自动更换" }, true, None);
-        let startup = MenuItem::new(
-            if startup { "开机自动启动 ✓" } else { "开机自动启动" },
-            true,
-            None,
-        );
-        let open_folder = MenuItem::new("打开壁纸文件夹", true, None);
-        let quit = MenuItem::new("退出", true, None);
-
-        let menu = Menu::new();
-        let _ = menu.append(&show);
-        let _ = menu.append(&next);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&pause);
-        let _ = menu.append(&startup);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&open_folder);
-        let _ = menu.append(&quit);
-
-        // 关键：禁止左键弹出菜单，左键只切换窗口显示。
-        let icon = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .with_tooltip("随遇 Wanderwall")
-            .with_icon(icon)
-            .build()
+        std::thread::Builder::new()
+            .name("wanderwall-tray".into())
+            .spawn(move || {
+                run_tray_thread(paused, startup, command_tx, control_rx);
+            })
             .ok()?;
 
-        let ids = (
-            show.id().clone(),
-            next.id().clone(),
-            pause.id().clone(),
-            startup.id().clone(),
-            open_folder.id().clone(),
-            quit.id().clone(),
-        );
-        let (tx, rx) = channel();
-        spawn_poller(tx, ids);
+        Some((Self { control: control_tx }, command_rx))
+    }
 
-        Some((Self { _icon: icon, pause, startup }, rx))
+    /// 返回可跨线程使用的控制发送端（供后台服务线程直接更新菜单，无需等 UI）。
+    pub fn control_sender(&self) -> Sender<TrayControl> {
+        self.control.clone()
     }
 
     pub fn set_pause_text(&self, paused: bool) {
-        let _ = self
-            .pause
-            .set_text(if paused { "继续自动更换" } else { "暂停自动更换" });
+        let _ = self.control.send(TrayControl::SetPaused(paused));
     }
 
     pub fn set_startup_text(&self, checked: bool) {
-        let _ = self.startup.set_text(if checked {
-            "开机自动启动 ✓"
-        } else {
-            "开机自动启动"
-        });
+        let _ = self.control.send(TrayControl::SetStartup(checked));
+    }
+
+    /// 退出前移除托盘图标（专用线程Drop），避免图标残留。
+    pub fn quit(&self) {
+        let _ = self.control.send(TrayControl::Quit);
     }
 }
 
-fn spawn_poller(
-    tx: Sender<TrayCommand>,
-    ids: (MenuId, MenuId, MenuId, MenuId, MenuId, MenuId),
+/// 托盘专用线程主体：创建图标与菜单，跑消息泵，处理菜单事件与控制命令。
+fn run_tray_thread(
+    paused: bool,
+    startup: bool,
+    command_tx: Sender<TrayCommand>,
+    control_rx: Receiver<TrayControl>,
 ) {
-    let (show, next, pause, startup, open_folder, quit) = ids;
-    std::thread::spawn(move || loop {
+    let Some(icon) = icon_from_png() else { return };
+
+    let show = MenuItem::new("显示 / 隐藏窗口", true, None);
+    let next = MenuItem::new("换一张壁纸", true, None);
+    let pause = MenuItem::new(if paused { "继续自动更换" } else { "暂停自动更换" }, true, None);
+    let startup_item = MenuItem::new(
+        if startup { "开机自动启动 ✓" } else { "开机自动启动" },
+        true,
+        None,
+    );
+    let open_folder = MenuItem::new("打开壁纸文件夹", true, None);
+    let quit = MenuItem::new("退出", true, None);
+
+    let menu = Menu::new();
+    let _ = menu.append(&show);
+    let _ = menu.append(&next);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&pause);
+    let _ = menu.append(&startup_item);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&open_folder);
+    let _ = menu.append(&quit);
+
+    // 禁止左键弹出菜单，左键只切换窗口显示。
+    let Ok(tray_icon) = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_tooltip("随遇 Wanderwall")
+        .with_icon(icon)
+        .build()
+    else {
+        return;
+    };
+
+    let ids = (
+        show.id().clone(),
+        next.id().clone(),
+        pause.id().clone(),
+        startup_item.id().clone(),
+        open_folder.id().clone(),
+        quit.id().clone(),
+    );
+    let (show_id, next_id, pause_id, startup_id, folder_id, quit_id) = ids;
+
+    loop {
         let mut command: Option<TrayCommand> = None;
 
         if let Ok(event) = TrayIconEvent::receiver().try_recv() {
@@ -115,17 +141,17 @@ fn spawn_poller(
 
         if command.is_none() {
             if let Ok(event) = MenuEvent::receiver().try_recv() {
-                command = if event.id == show {
+                command = if event.id == show_id {
                     Some(TrayCommand::ToggleWindow)
-                } else if event.id == next {
+                } else if event.id == next_id {
                     Some(TrayCommand::Next)
-                } else if event.id == pause {
+                } else if event.id == pause_id {
                     Some(TrayCommand::TogglePause)
-                } else if event.id == startup {
+                } else if event.id == startup_id {
                     Some(TrayCommand::ToggleStartup)
-                } else if event.id == open_folder {
+                } else if event.id == folder_id {
                     Some(TrayCommand::OpenFolder)
-                } else if event.id == quit {
+                } else if event.id == quit_id {
                     Some(TrayCommand::Quit)
                 } else {
                     None
@@ -133,11 +159,51 @@ fn spawn_poller(
             }
         }
 
+        // 处理 UI 线程发来的控制命令：菜单文字更新与退出都在本线程执行。
+        if let Ok(control) = control_rx.try_recv() {
+            match control {
+                TrayControl::SetPaused(p) => {
+                    let _ = pause.set_text(if p { "继续自动更换" } else { "暂停自动更换" });
+                }
+                TrayControl::SetStartup(on) => {
+                    let _ = startup_item.set_text(if on {
+                        "开机自动启动 ✓"
+                    } else {
+                        "开机自动启动"
+                    });
+                }
+                TrayControl::Quit => {
+                    // 本线程创建的图标在本线程 Drop，确保立即从托盘移除。
+                    drop(tray_icon);
+                    return;
+                }
+            }
+        }
+
         if let Some(command) = command {
-            if tx.send(command).is_err() {
+            if command_tx.send(command).is_err() {
                 break;
             }
         }
-        std::thread::sleep(Duration::from_millis(30));
-    });
+
+        // tray-icon 的事件由本线程的消息泵投递（build 时创建的隐藏窗口）。
+        // 这里用 PeekMessage 驱动消息循环，否则收不到托盘点击。
+        pump_messages_once();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// 派发一次当前线程的消息队列（tray-icon 的隐藏窗口需要它来投递点击/菜单事件）。
+fn pump_messages_once() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    };
+    unsafe {
+        let mut msg = MSG::default();
+        if PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
 }

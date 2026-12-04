@@ -5,6 +5,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::tray::TrayControl;
 use crate::{photo, settings, system, tray::TrayCommand};
 
 /// 通知 UI 层：壁纸已在后台更换，需要刷新画面与状态文字。
@@ -27,6 +28,7 @@ pub fn start(
     event_tx: Sender<ServiceEvent>,
     window_ready: Arc<AtomicBool>,
     window_request: Sender<()>,
+    tray_control: Sender<TrayControl>,
 ) {
     std::thread::spawn(move || {
         let mut last_check = std::time::Instant::now();
@@ -59,13 +61,19 @@ pub fn start(
                     }
                     TrayCommand::TogglePause => {
                         let mut settings = settings::Settings::load();
-                        settings.interval_minutes = if settings.interval_minutes == 0 {
-                            1440
+                        if settings.interval_minutes == 0 {
+                            let saved = settings.interval_before_pause;
+                            settings.interval_minutes = if saved > 0 { saved } else { 1440 };
+                            settings.interval_before_pause = 0;
                         } else {
-                            0
-                        };
+                            settings.interval_before_pause = settings.interval_minutes;
+                            settings.interval_minutes = 0;
+                        }
                         settings.save();
-                        let text = if settings.interval_minutes == 0 {
+                        let paused = settings.interval_minutes == 0;
+                        // 直接通知托盘线程更新菜单文字，不依赖 UI 的 update 循环。
+                        let _ = tray_control.send(TrayControl::SetPaused(paused));
+                        let text = if paused {
                             "已暂停自动更换"
                         } else {
                             "已继续自动更换"
@@ -78,6 +86,7 @@ pub fn start(
                         settings.run_at_startup = !settings.run_at_startup;
                         settings.save();
                         let ok = system::set_startup(settings.run_at_startup);
+                        let _ = tray_control.send(TrayControl::SetStartup(settings.run_at_startup));
                         let text = if settings.run_at_startup {
                             if ok { "已开启开机自动启动（静默）" } else { "开机自启写入失败" }
                         } else if ok {
@@ -104,7 +113,7 @@ pub fn start(
                 }
             }
 
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(100));
         }
     });
 }
@@ -118,8 +127,13 @@ fn fetch_and_apply() -> Option<ServiceEvent> {
     };
 
     let mut problems: Vec<String> = Vec::new();
-    if settings.update_wallpaper && !system::set_wallpaper(&photo.path) {
-        problems.push("桌面壁纸设置失败".into());
+    if settings.update_wallpaper {
+        if !system::set_wallpaper(&photo.path) {
+            problems.push("桌面壁纸设置失败".into());
+        } else {
+            // 壁纸真正设置成功后才触发 Unsplash 下载追踪（异步）。
+            photo::track_download(&photo.download_location, &settings.access_key);
+        }
     }
     if settings.update_lock {
         if let Err(error) = system::set_lock_screen(&photo.path) {
@@ -135,6 +149,9 @@ fn fetch_and_apply() -> Option<ServiceEvent> {
     settings.last_photographer = photo.photographer.clone();
     settings.last_source = photo.source.clone();
     settings.save();
+
+    // 更新完 current/previous 后清理旧图，二者都会被保护不会被删。
+    photo::cleanup_old(&settings);
 
     let bytes = std::fs::read(&photo.path).unwrap_or_default();
     if !problems.is_empty() {

@@ -346,6 +346,14 @@ pub fn set_lock_screen(path: &Path) -> Result<(), String> {
     operation.get().map_err(|e| e.to_string())
 }
 
+/// 在后台线程设置锁屏，避免 WinRT 异步等待阻塞 UI 线程。
+pub fn set_lock_screen_async(path: &Path) {
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = set_lock_screen(&path);
+    });
+}
+
 /// 开机启动：在用户 Startup 文件夹放一个指向当前 exe + --tray 的快捷方式。
 /// 不写注册表（注册表在部分安全策略下会被拦），
 const SHORTCUT_NAME: &str = "Wanderwall.lnk";
