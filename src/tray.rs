@@ -7,8 +7,8 @@
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 pub enum TrayCommand {
     /// 左键单击托盘图标：显示 / 隐藏窗口
@@ -187,14 +187,16 @@ fn run_tray_thread(
         }
 
         // tray-icon 的事件由本线程的消息泵投递（build 时创建的隐藏窗口）。
-        // 这里用 PeekMessage 驱动消息循环，否则收不到托盘点击。
-        pump_messages_once();
+        // 必须排空队列：每次只取一条的话，鼠标移动/定时器消息会把点击事件挤后，
+        // 表现为「点了没反应」。
+        while pump_message() {}
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-/// 派发一次当前线程的消息队列（tray-icon 的隐藏窗口需要它来投递点击/菜单事件）。
-fn pump_messages_once() {
+/// 派发当前线程消息队列中的一条消息；队列已空时返回 false。
+/// （tray-icon 的隐藏窗口需要它来投递点击/菜单事件。）
+fn pump_message() -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
@@ -204,6 +206,9 @@ fn pump_messages_once() {
         if PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            true
+        } else {
+            false
         }
     }
 }

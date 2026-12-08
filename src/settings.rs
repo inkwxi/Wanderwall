@@ -184,14 +184,24 @@ impl Settings {
             return false;
         };
         let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, text).is_err() {
+        // 写 + fsync：不 sync 就 rename，断电后可能 rename 出一个空配置。
+        {
+            use std::io::Write;
+            let Ok(mut file) = std::fs::File::create(&tmp) else {
+                return false;
+            };
+            if file.write_all(text.as_bytes()).is_err() || file.sync_all().is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return false;
+            }
+        }
+        // rename 在 Windows 上走 MoveFileExW + MOVEFILE_REPLACE_EXISTING，可直接覆盖。
+        // 先 remove_file 反而会开一个「配置已删、新文件还没就位」的空窗，此时断电就丢配置。
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
             return false;
         }
-        // Windows 上 rename 不能覆盖已存在文件，需先删除目标。
-        if path.exists() && std::fs::remove_file(&path).is_err() {
-            return false;
-        }
-        std::fs::rename(&tmp, &path).is_ok()
+        true
     }
 
     pub fn active_resolutions(&self) -> Vec<String> {
@@ -227,10 +237,6 @@ pub fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-pub fn is_recent(file: &str) -> bool {
-    !file.is_empty() && Path::new(file).exists()
 }
 
 #[cfg(test)]

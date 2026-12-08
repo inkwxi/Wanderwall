@@ -15,11 +15,11 @@ pub enum ServiceEvent {
         photographer: String,
         source: String,
         fallback: bool,
-        bytes: Vec<u8>,
+        /// 已解码好的像素，UI 线程只负责上传纹理（8K 图在 UI 线程解码会卡住画面）。
+        pixels: eframe::egui::ColorImage,
     },
     Message(String),
     ToggleWindow { visible: bool },
-    WindowToggled { visible: bool },
     SettingsChanged,
 }
 
@@ -32,6 +32,9 @@ pub fn start(
 ) {
     std::thread::spawn(move || {
         let mut last_check = std::time::Instant::now();
+        // 手动换图的时间消抖：连点时 channel 里会积压多条 Next，若只靠「正在下载」
+        // 标志判断，这些命令会在下载结束后依次执行，串行下好几张。
+        let mut last_manual: Option<std::time::Instant> = None;
 
         loop {
             // 处理托盘命令
@@ -54,9 +57,15 @@ pub fn start(
                         system::open_folder(&settings.save_folder);
                     }
                     TrayCommand::Next => {
-                        let _ = event_tx.send(ServiceEvent::Message("正在换一张…".into()));
-                        if let Some(event) = fetch_and_apply() {
-                            let _ = event_tx.send(event);
+                        let throttled = last_manual
+                            .map(|at| at.elapsed() < Duration::from_secs(3))
+                            .unwrap_or(false);
+                        if !throttled {
+                            last_manual = Some(std::time::Instant::now());
+                            let _ = event_tx.send(ServiceEvent::Message("正在换一张…".into()));
+                            if let Some(event) = fetch_and_apply() {
+                                let _ = event_tx.send(event);
+                            }
                         }
                     }
                     TrayCommand::TogglePause => {
@@ -121,8 +130,8 @@ pub fn start(
 /// 取一张新壁纸并应用（壁纸/锁屏），返回给 UI 的事件。
 fn fetch_and_apply() -> Option<ServiceEvent> {
     let settings = settings::Settings::load();
-    let photo = match photo::fetch(&settings) {
-        Ok(photo) => photo,
+    let (photo, pixels) = match photo::fetch(&settings) {
+        Ok(result) => result,
         Err(error) => return Some(ServiceEvent::Message(format!("获取图片失败：{}", error))),
     };
 
@@ -153,7 +162,6 @@ fn fetch_and_apply() -> Option<ServiceEvent> {
     // 更新完 current/previous 后清理旧图，二者都会被保护不会被删。
     photo::cleanup_old(&settings);
 
-    let bytes = std::fs::read(&photo.path).unwrap_or_default();
     if !problems.is_empty() {
         return Some(ServiceEvent::Message(problems.join("；")));
     }
@@ -163,6 +171,6 @@ fn fetch_and_apply() -> Option<ServiceEvent> {
         photographer: photo.photographer,
         source: photo.source,
         fallback: photo.fallback,
-        bytes,
+        pixels,
     })
 }

@@ -1,7 +1,20 @@
 use crate::settings::Settings;
+use eframe::egui::ColorImage;
 use serde_json::Value;
-use std::io::Read;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+/// 带读超时的请求构造器。
+/// 用 `timeout_read` 而不是 `timeout`：后者是整体 deadline，慢网下几十 MB 的图会被误杀；
+/// 前者是单次 socket 读超时，正常下载时每次读到数据都会重置计时。
+/// 默认 agent 的 `timeout_read` 是 None（可永久阻塞），服务器连上却不返回数据时会把
+/// wanderwall-service 线程钉死，导致换图/暂停/退出全部失灵。
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout_read(std::time::Duration::from_secs(30))
+        .build()
+}
 
 #[derive(Clone, Debug)]
 pub struct Photo {
@@ -79,9 +92,10 @@ fn text_hits_word(text: &str, word: &str) -> bool {
 }
 
 
-pub fn fetch(settings: &Settings) -> Result<Photo, String> {
+pub fn fetch(settings: &Settings) -> Result<(Photo, ColorImage), String> {
     std::fs::create_dir_all(&settings.save_folder)
         .map_err(|e| format!("无法创建保存目录：{}", e))?;
+    remove_leftovers(&settings.save_folder);
 
     let (width, height) = if settings.auto_resolution {
         crate::system::target_resolution(settings.cap_4k, settings.resolution_scale)
@@ -119,7 +133,8 @@ pub fn fetch(settings: &Settings) -> Result<Photo, String> {
 
             let auth = format!("Client-ID {}", settings.access_key.trim());
             let fetch_json = |api_url: &str| -> Result<Value, String> {
-                let response = ureq::get(api_url)
+                let response = agent()
+                    .get(api_url)
                     .set("Authorization", &auth)
                     .call()
                     .map_err(|e| format!("Unsplash 请求失败：{}", e))?;
@@ -205,7 +220,8 @@ pub fn fetch(settings: &Settings) -> Result<Photo, String> {
             )
         };
 
-    let response = ureq::get(&image_url)
+    let response = agent()
+        .get(&image_url)
         .call()
         .map_err(|e| format!("下载图片失败：{}", e))?;
     let mut bytes = Vec::new();
@@ -216,21 +232,78 @@ pub fn fetch(settings: &Settings) -> Result<Photo, String> {
     if bytes.is_empty() {
         return Err("下载到的图片为空".into());
     }
+    // 先解码再落盘：坏图不会占着磁盘当成壁纸，也避免 UI 线程解码卡顿。
+    let pixels = to_color_image(&bytes)?;
 
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let path = settings.save_folder.join(format!("wanderwall-{}.jpg", stamp));
-    std::fs::write(&path, &bytes).map_err(|e| format!("保存图片失败：{}", e))?;
+    write_atomic(&path, &bytes).map_err(|e| format!("保存图片失败：{}", e))?;
 
-    Ok(Photo {
-        path,
-        title,
-        photographer,
-        source,
-        fallback,
-        download_location,
-        width: out_w,
-        height: out_h,
-    })
+    Ok((
+        Photo {
+            path,
+            title,
+            photographer,
+            source,
+            fallback,
+            download_location,
+            width: out_w,
+            height: out_h,
+        },
+        pixels,
+    ))
+}
+
+/// 原子写盘：先写 `.part` 并 fsync，再 rename 覆盖目标。
+///
+/// 强杀或断电时目录里最多留下一个 `wanderwall-*.jpg.part`，绝不会出现内容被截断的
+/// `.jpg`——后者会被当成有效壁纸设上去（灰色/半张图），且 cleanup_old 还会把它算作
+/// 一张「旧图」保留，污染很久。rename 在同一分区上是原子操作，Windows 的
+/// MoveFileExW + MOVEFILE_REPLACE_EXISTING 支持覆盖已存在文件。
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("jpg.part");
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        // 让数据真正落到介质上，否则断电后 rename 出来的可能是空文件。
+        file.sync_all()?;
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// 清理上次被强杀/断电留下的半成品（`.part`）与 0 字节的破损图片。
+fn remove_leftovers(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("wanderwall-") {
+            continue;
+        }
+        let path = entry.path();
+        let is_part = name.ends_with(".part");
+        let is_empty_jpg = name.ends_with(".jpg")
+            && entry.metadata().map(|m| m.len() == 0).unwrap_or(false);
+        if is_part || is_empty_jpg {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 解码成 egui 纹理数据。8K 图会有上百 MB 中间缓冲，只在后台线程调用。
+pub fn to_color_image(bytes: &[u8]) -> Result<ColorImage, String> {
+    let image = load_image(bytes)?;
+    let rgba = image.to_rgba8();
+    Ok(ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    ))
 }
 
 /// 触发 Unsplash 下载追踪端点（异步，不阻塞调用方）。
@@ -242,7 +315,7 @@ pub fn track_download(url: &str, access_key: &str) {
     let url = url.to_string();
     let auth = format!("Client-ID {}", access_key.trim());
     std::thread::spawn(move || {
-        let _ = ureq::get(&url).set("Authorization", &auth).call();
+        let _ = agent().get(&url).set("Authorization", &auth).call();
     });
 }
 
@@ -278,13 +351,56 @@ pub fn cleanup_old(settings: &Settings) {
     // 保留当前/上一张不参与删除。
     let protected = [&settings.current_file, &settings.previous_file];
     files.sort_by_key(|(_, t)| *t);
-    let excess = files.len() - keep;
-    for (path, _) in files.into_iter().take(excess) {
+    let mut remaining = files.len();
+    for (path, _) in files {
+        if remaining <= keep {
+            break;
+        }
         let s = path.to_string_lossy();
         if protected.iter().any(|p| *p == s.as_ref()) {
             continue;
         }
-        let _ = std::fs::remove_file(path);
+        if std::fs::remove_file(path).is_ok() {
+            remaining -= 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 原子写：目标文件内容完整，且不留 .part。
+    #[test]
+    fn write_atomic_leaves_no_partial() {
+        let dir = std::env::temp_dir().join(format!("ww-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wanderwall-20260101-000000.jpg");
+        write_atomic(&path, b"hello").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+        assert!(!path.with_extension("jpg.part").exists(), "残留了 .part");
+        // 覆盖已有文件也应成功（Windows rename 语义）。
+        write_atomic(&path, b"world!").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"world!");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 上次强杀留下的 .part 与 0 字节 jpg 会被清掉，正常图片不动。
+    #[test]
+    fn leftovers_are_removed() {
+        let dir = std::env::temp_dir().join(format!("ww-left-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("wanderwall-1.jpg.part");
+        let empty = dir.join("wanderwall-2.jpg");
+        let good = dir.join("wanderwall-3.jpg");
+        std::fs::write(&part, b"half").unwrap();
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::write(&good, b"ok").unwrap();
+        remove_leftovers(&dir);
+        assert!(!part.exists(), ".part 未清理");
+        assert!(!empty.exists(), "空图片未清理");
+        assert!(good.exists(), "正常图片被误删");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

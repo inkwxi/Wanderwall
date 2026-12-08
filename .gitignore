@@ -12,6 +12,9 @@
 settings.json
 *.lnk
 
+# 本地工作临时目录（截图 raw、临时脚本）
+/.workbuddy/
+
 # 编辑器 / 系统
 .vscode/
 .idea/

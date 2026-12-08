@@ -6,7 +6,7 @@ use windows::core::{HSTRING, Interface};
 use windows::Storage::{IStorageFile, StorageFile};
 use windows::System::UserProfile::LockScreen;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
 };
@@ -22,15 +22,6 @@ pub fn acquire_single_instance() -> Option<HANDLE> {
             return None;
         }
         Some(handle)
-    }
-}
-
-/// 进程退出前释放互斥体（正常退出时操作系统也会自动释放）。
-#[allow(dead_code)]
-pub fn release_single_instance(handle: HANDLE) {
-    unsafe {
-        let _ = ReleaseMutex(handle);
-        let _ = windows::Win32::Foundation::CloseHandle(handle);
     }
 }
 
@@ -184,18 +175,6 @@ pub fn is_window_visible() -> bool {
     }
 }
 
-/// 让主窗口真正进入最大化状态（与从托盘显示时相同的路径）。
-pub fn maximize_window() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MAXIMIZE};
-    let Some(hwnd) = find_main_window() else {
-        return false;
-    };
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-    }
-    true
-}
-
 /// 把主窗口按「外框」精确铺满工作区。
 pub fn fit_window_to_work_area() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -228,9 +207,13 @@ fn find_main_window() -> Option<windows::Win32::Foundation::HWND> {
 /// 窗口当前是否处于「已显示」状态（由 hide/show 维护，与 Win32 可见位解耦）。
 static WINDOW_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// winit 会因 `WindowFlags::ON_TASKBAR` 自动加上 `WS_EX_APPWINDOW`。
+/// 它与 `WS_EX_TOOLWINDOW` 冲突时 APPWINDOW 优先，导致隐藏后仍出现在任务栏和 Alt+Tab。
+const WS_EX_APPWINDOW_BIT: isize = 0x0004_0000;
+
 /// 隐藏到托盘：不再用 SW_HIDE。
 /// SW_HIDE 会让 winit 的重绘请求失效，eframe 的事件循环退化成忙等（单核跑满）。
-/// 改为保持窗口可见、移出屏幕外，并加 TOOLWINDOW 样式使其不出现在任务栏和 Alt+Tab。
+/// 改为保持窗口可见、移出屏幕外，并加 TOOLWINDOW / 去掉 APPWINDOW 使其不出现在任务栏和 Alt+Tab。
 pub fn hide_window() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
@@ -242,7 +225,11 @@ pub fn hide_window() -> bool {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW.0 as isize);
+        let _ = SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            (ex | WS_EX_TOOLWINDOW.0 as isize) & !WS_EX_APPWINDOW_BIT,
+        );
         let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = SetWindowPos(
             hwnd,
@@ -273,7 +260,11 @@ pub fn show_window() -> bool {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_TOOLWINDOW.0 as isize));
+        let _ = SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            (ex & !(WS_EX_TOOLWINDOW.0 as isize)) | WS_EX_APPWINDOW_BIT,
+        );
 
         // 隐藏状态下先置为最大化并铺满工作区，随后一次性淡入，避免中间态跳变。
         let mut place = WINDOWPLACEMENT {
@@ -440,22 +431,6 @@ pub fn sync_startup_registry(enabled: bool) -> bool {
 
 pub fn open_folder(path: &Path) {
     let _ = Command::new("explorer.exe").arg(path).spawn();
-}
-
-pub fn open_url(url: &str) {
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let url_w = HSTRING::from(url);
-    unsafe {
-        let _ = ShellExecuteW(
-            None,                       // hwnd
-            windows::core::PCWSTR::null(),
-            &url_w,
-            windows::core::PCWSTR::null(),
-            windows::core::PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-    }
 }
 
 /// 后台驻留时的资源策略：
