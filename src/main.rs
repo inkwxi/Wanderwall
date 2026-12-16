@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod log;
 mod photo;
 mod service;
 mod settings;
@@ -8,14 +9,28 @@ mod tray;
 
 use eframe::egui;
 use egui::{Area, Color32, TextureHandle, TextureOptions, ViewportCommand};
-use photo::Photo;
-use service::ServiceEvent;
-use settings::{now_secs, Settings, RESOLUTIONS};
+use service::{FetchJob, ManualThrottle, ServiceEvent};
+use settings::{now_secs, HistoryEntry, Settings, SettingsStore, RESOLUTIONS};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tray::Tray;
+use tray::{Tray, TrayCommand, TrayControl};
 
-type FetchResult = Result<(Photo, egui::ColorImage), String>;
+/// 后台线程通过它唤醒 UI 重绘。窗口隐藏时 UI 不再每 500ms 空转轮询，
+/// 只在真正有事件（托盘操作、换图完成、历史加载完成）时被叫醒。
+static UI_CTX: OnceLock<egui::Context> = OnceLock::new();
+
+pub fn wake_ui() {
+    if let Some(ctx) = UI_CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
+/// UI 线程是否已创建（静默托盘阶段为 false，此时托盘点击需要请求建窗而不是切换显隐）。
+pub fn is_ui_ready() -> bool {
+    UI_CTX.get().is_some()
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Panel {
@@ -33,6 +48,36 @@ enum SettingsTab {
     Storage,
 }
 
+/// 发给后台线程的「上一张 / 下一张」历史切换请求。
+struct NavRequest {
+    pos: usize,
+    entry: HistoryEntry,
+    message: &'static str,
+}
+
+/// 后台线程读盘 + 解码完成后回传给 UI 的结果。
+struct NavDone {
+    pos: usize,
+    entry: HistoryEntry,
+    message: &'static str,
+    result: Result<egui::ColorImage, String>,
+}
+
+fn spawn_nav_load(req: NavRequest, tx: Sender<NavDone>) {
+    std::thread::spawn(move || {
+        let result = std::fs::read(&req.entry.path)
+            .map_err(|e| format!("读取图片失败：{}", e))
+            .and_then(|bytes| photo::to_color_image(&bytes));
+        let _ = tx.send(NavDone {
+            pos: req.pos,
+            entry: req.entry,
+            message: req.message,
+            result,
+        });
+        wake_ui();
+    });
+}
+
 struct WanderApp {
     settings: Settings,
     texture: Option<TextureHandle>,
@@ -44,14 +89,31 @@ struct WanderApp {
     panel: Panel,
     settings_tab: SettingsTab,
     busy: bool,
-    tx: Sender<FetchResult>,
-    rx: Receiver<FetchResult>,
+    /// 共享配置存储：UI 与后台服务都通过它读写，避免并发写 settings.json。
+    store: Arc<SettingsStore>,
+    /// 发给单一换图工作线程的请求通道。
+    fetch_tx: Sender<FetchJob>,
+    /// 手动换图节流（与托盘菜单共用）。
+    throttle: ManualThrottle,
     temp_save_folder: String,
-    pending_previous: Option<Vec<u8>>,
-    previous_snapshot: Option<String>,
+    /// 历史切换在后台线程读盘/解码，结果经此通道回到 UI 线程。
+    nav_tx: Sender<NavDone>,
+    nav_rx: Receiver<NavDone>,
+    nav_busy: bool,
+    /// 缓存的屏幕比例说明，每 2 秒刷新一次（避免每帧 EnumDisplayMonitors）。
+    screen_desc: String,
+    screen_checked_at: Instant,
     tray: Option<Tray>,
     service_rx: Receiver<ServiceEvent>,
     window_visible: bool,
+    /// 与后台服务共享的「窗口是否可见」标志：隐藏时换图不再把整张解码图发给 UI。
+    visible_flag: Arc<AtomicBool>,
+    /// 当前纹理对应的图片路径。隐藏期间换了图时，重新显示时据此补载纹理。
+    texture_path: String,
+    /// 重新显示时后台补载纹理的结果。
+    tex_tx: Sender<Result<(String, egui::ColorImage), String>>,
+    tex_rx: Receiver<Result<(String, egui::ColorImage), String>>,
+    tex_busy: bool,
     start_in_tray: bool,
     /// 当前打开的自绘下拉菜单（id），配合 Area 使用。
     open_combo: Option<String>,
@@ -73,9 +135,19 @@ impl WanderApp {
         start_in_tray: bool,
         tray: Option<Tray>,
         service_rx: Receiver<ServiceEvent>,
+        store: Arc<SettingsStore>,
+        fetch_tx: Sender<FetchJob>,
+        throttle: ManualThrottle,
+        visible_flag: Arc<AtomicBool>,
     ) -> Self {
-        let settings = Settings::load();
-        let (tx, rx) = channel();
+        let settings = store.snapshot();
+        let (nav_tx, nav_rx) = channel();
+        let (tex_tx, tex_rx) = channel();
+        let _ = UI_CTX.set(cc.egui_ctx.clone());
+        visible_flag.store(!start_in_tray, Ordering::Release);
+        let screen_desc = system::detect_screens()
+            .map(|s| s.describe())
+            .unwrap_or_else(|| "未检测到显示器".to_string());
 
         let mut app = Self {
             settings,
@@ -87,14 +159,23 @@ impl WanderApp {
             panel: Panel::None,
             settings_tab: SettingsTab::General,
             busy: false,
-            tx,
-            rx,
+            store,
+            fetch_tx,
+            throttle,
             temp_save_folder: String::new(),
-            pending_previous: None,
-            previous_snapshot: None,
+            nav_tx,
+            nav_rx,
+            nav_busy: false,
+            screen_desc,
+            screen_checked_at: Instant::now(),
             tray,
             service_rx,
             window_visible: !start_in_tray,
+            visible_flag,
+            texture_path: String::new(),
+            tex_tx,
+            tex_rx,
+            tex_busy: false,
             start_in_tray,
             open_combo: None,
             combo_anchor: egui::Pos2::ZERO,
@@ -107,41 +188,46 @@ impl WanderApp {
         };
         app.temp_save_folder = app.settings.save_folder.to_string_lossy().to_string();
 
-        if !app.settings.current_file.is_empty() {
-            let path = std::path::PathBuf::from(&app.settings.current_file);
-            if let Ok(bytes) = std::fs::read(&path) {
-                app.set_texture(cc.egui_ctx.clone(), &bytes);
-                app.status_title = if app.settings.last_title.is_empty() {
-                    "今日壁纸".into()
+        let current = app.settings.current_file.clone();
+        let has_current = !current.is_empty() && std::path::Path::new(&current).exists();
+        if !current.is_empty() {
+            app.status_title = if app.settings.last_title.is_empty() {
+                "今日壁纸".into()
+            } else {
+                app.settings.last_title.clone()
+            };
+            let photographer = if app.settings.last_photographer.is_empty() {
+                if app.settings.access_key.trim().is_empty() {
+                    "Picsum / Unsplash".to_string()
                 } else {
-                    app.settings.last_title.clone()
-                };
-                let photographer = if app.settings.last_photographer.is_empty() {
-                    if app.settings.access_key.trim().is_empty() {
-                        "Picsum / Unsplash".to_string()
-                    } else {
-                        "Unsplash".to_string()
-                    }
+                    "Unsplash".to_string()
+                }
+            } else {
+                app.settings.last_photographer.clone()
+            };
+            app.status_meta = format!("摄影师：{}", photographer);
+            app.source_url = if app.settings.last_source.is_empty() {
+                if app.settings.access_key.trim().is_empty() {
+                    "https://picsum.photos".to_string()
                 } else {
-                    app.settings.last_photographer.clone()
-                };
-                app.status_meta = format!("摄影师：{}", photographer);
-                app.source_url = if app.settings.last_source.is_empty() {
-                    if app.settings.access_key.trim().is_empty() {
-                        "https://picsum.photos".to_string()
-                    } else {
-                        "https://unsplash.com".to_string()
-                    }
-                } else {
-                    app.settings.last_source.clone()
-                };
-            }
+                    "https://unsplash.com".to_string()
+                }
+            } else {
+                app.settings.last_source.clone()
+            };
         }
 
-        let stale = app.settings.interval_minutes == 0
-            || now_secs().saturating_sub(app.settings.last_update)
+        if has_current {
+            // P2-9：首张壁纸交给后台线程读盘+解码，不阻塞首帧；结果经 tex_rx 回到 update()。
+            app.reload_texture_if_stale();
+        }
+
+        // 「关闭（仅手动更换）」= interval 0，不应被当成「已过期」而每次启动都换图；
+        // 只有确实没有可用壁纸（当前文件缺失）时才取一张。
+        let stale = app.settings.interval_minutes > 0
+            && now_secs().saturating_sub(app.settings.last_update)
                 >= app.settings.interval_minutes * 60;
-        if stale || app.texture.is_none() {
+        if stale || !has_current {
             app.request_new();
         }
         app
@@ -151,23 +237,45 @@ impl WanderApp {
         self.texture = Some(ctx.load_texture("wallpaper", pixels, TextureOptions::LINEAR));
     }
 
-    fn set_texture(&mut self, ctx: egui::Context, bytes: &[u8]) {
-        if let Ok(pixels) = photo::to_color_image(bytes) {
-            self.set_texture_pixels(ctx, pixels);
+    /// 隐藏期间换过图时，纹理仍是旧的：在后台重新读盘解码当前壁纸，显示时再补上。
+    fn reload_texture_if_stale(&mut self) {
+        let path = self.settings.current_file.clone();
+        if path.is_empty() || path == self.texture_path || self.tex_busy {
+            return;
         }
+        self.tex_busy = true;
+        let tx = self.tex_tx.clone();
+        std::thread::spawn(move || {
+            let result = std::fs::read(&path)
+                .map_err(|e| format!("读取图片失败：{}", e))
+                .and_then(|bytes| photo::to_color_image(&bytes))
+                .map(|pixels| (path, pixels));
+            let _ = tx.send(result);
+            wake_ui();
+        });
     }
 
     fn request_new(&mut self) {
         if self.busy {
+            self.show_message("正在换一张，请稍候…");
+            return;
+        }
+        if !self.throttle.try_acquire() {
+            // 3 秒内重复点击（上一次下载可能已经结束）也统一用这句提示。
+            self.show_message("正在换一张，请稍候…");
             return;
         }
         self.busy = true;
-        let settings = self.settings.clone();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            // fetch 已在后台线程解码，UI 线程只上传纹理。
-            let _ = tx.send(photo::fetch(&settings));
-        });
+        // 统一交给后台单一换图线程：与定时/托盘换图串行，不再由 UI 自己开线程下载。
+        if self.fetch_tx.send(FetchJob::Manual).is_err() {
+            self.busy = false;
+            self.show_message("后台换图服务未就绪");
+            return;
+        }
+        if self.texture.is_some() {
+            // 首次触发用短提示；只有「正在换 / 3 秒内重复点」才用「请稍候」。
+            self.show_message("正在换一张…");
+        }
     }
 
     fn show_message(&mut self, text: impl Into<String>) {
@@ -204,13 +312,8 @@ impl WanderApp {
             let bg = egui::Frame::new()
                 .fill(theme::glass(theme::GLASS_ALPHA))
                 .corner_radius(10.0)
-                .stroke(egui::Stroke::new(1.0_f32, theme::line(30)))
-                .shadow(egui::epaint::Shadow {
-                    offset: [0, 8],
-                    blur: 20,
-                    spread: 0,
-                    color: theme::shadow(),
-                })
+                .stroke(egui::Stroke::new(1.0_f32, theme::glass_border()))
+                .shadow(theme::float_shadow())
                 .inner_margin(egui::Margin::same(6));
             bg.show(ui, |ui| {
                 ui.set_width(width - 12.0);
@@ -249,9 +352,17 @@ impl WanderApp {
                                 self.settings.interval_before_pause = 0;
                             }
                             self.settings.interval_minutes = value;
-                            self.settings.save();
+                            let minutes = self.settings.interval_minutes;
+                            let before = self.settings.interval_before_pause;
+                            let (_, saved) = self.store.update(|s| {
+                                s.interval_minutes = minutes;
+                                s.interval_before_pause = before;
+                            });
                             if let Some(t) = &self.tray {
                                 t.set_pause_text(value == 0);
+                            }
+                            if !saved {
+                                self.show_message("保存失败，请检查磁盘权限");
                             }
                             close = true;
                         }
@@ -299,7 +410,15 @@ impl WanderApp {
                             self.settings.resolutions = list;
                             self.settings.resolution = self.settings.active_resolutions()
                                 .first().cloned().unwrap_or_else(|| "2560x1440".into());
-                            self.settings.save();
+                            let resolutions = self.settings.resolutions.clone();
+                            let resolution = self.settings.resolution.clone();
+                            let (_, saved) = self.store.update(|s| {
+                                s.resolutions = resolutions;
+                                s.resolution = resolution;
+                            });
+                            if !saved {
+                                self.show_message("保存失败，请检查磁盘权限");
+                            }
                         }
                     }
                 }
@@ -325,14 +444,18 @@ impl WanderApp {
         }
     }
 
-    /// 同步托盘菜单文字与设置面板状态（托盘在后台线程改动后）。
+    /// 同步托盘菜单文字与后台改动的字段（托盘在后台线程改动后）。
+    /// 只合并托盘能改的字段与运行期字段，不整包重载——否则会冲掉设置面板里尚未保存的编辑。
     fn sync_tray_menu(&mut self) {
-        self.settings = Settings::load();
+        let disk = self.store.snapshot();
+        self.settings.interval_minutes = disk.interval_minutes;
+        self.settings.interval_before_pause = disk.interval_before_pause;
+        self.settings.run_at_startup = disk.run_at_startup;
+        self.settings.sync_runtime_from(&disk);
         if let Some(t) = &self.tray {
-            t.set_pause_text(self.settings.interval_minutes == 0);
-            t.set_startup_text(self.settings.run_at_startup);
+            t.set_pause_text(disk.interval_minutes == 0);
+            t.set_startup_text(disk.run_at_startup);
         }
-        self.temp_save_folder = self.settings.save_folder.to_string_lossy().to_string();
     }
 
     /// 处理后台服务发来的事件。
@@ -345,24 +468,46 @@ impl WanderApp {
             match event {
                 ServiceEvent::ToggleWindow { visible } => {
                     self.window_visible = visible;
+                    self.visible_flag.store(visible, Ordering::Release);
+                    if visible {
+                        // 隐藏期间换过图时，纹理还是旧的：显示前在后台补载当前壁纸。
+                        self.reload_texture_if_stale();
+                    }
                     ctx.request_repaint();
                 }
                 ServiceEvent::SettingsChanged => self.sync_tray_menu(),
                 ServiceEvent::Message(text) => self.show_message(text),
+                ServiceEvent::FetchFailed(text) => {
+                    self.busy = false;
+                    self.show_message(text);
+                }
                 ServiceEvent::PhotoChanged {
                     title,
                     photographer,
                     source,
                     fallback,
                     pixels,
+                    warning,
                 } => {
-                    self.set_texture_pixels(ctx.clone(), pixels);
-                    // 不整体重载 settings：会丢弃设置面板里尚未点击「保存设置」的修改。
-                    // 换图相关字段已由 service 线程写入配置文件，这里只更新展示状态。
+                    self.busy = false;
+                    // 静默托盘阶段窗口未创建时事件不携带像素；窗口启动时会从磁盘加载当前壁纸。
+                    let has_pixels = pixels.is_some();
+                    if let Some(pixels) = pixels {
+                        self.set_texture_pixels(ctx.clone(), pixels);
+                    }
+                    // 不整包重载 settings：会丢弃设置面板里尚未点击「保存设置」的修改。
+                    // 换图相关运行期字段已由后台线程原子写入 store，这里只同步这些字段和展示状态。
                     self.status_title = title;
                     self.status_meta = format!("摄影师：{}", photographer);
                     self.source_url = source;
-                    if fallback {
+                    let disk = self.store.snapshot();
+                    self.settings.sync_runtime_from(&disk);
+                    if has_pixels {
+                        self.texture_path = self.settings.current_file.clone();
+                    }
+                    if let Some(warning) = warning {
+                        self.show_message(warning);
+                    } else if fallback {
                         self.show_message("当前为随机图库，填入密钥后可用关键词筛选");
                     } else if self.settings.notify {
                         self.show_message("壁纸已更新");
@@ -372,44 +517,105 @@ impl WanderApp {
         }
     }
 
-    fn apply_photo(&mut self, photo: Photo, pixels: egui::ColorImage, ctx: &egui::Context) {
-        self.set_texture_pixels(ctx.clone(), pixels);
-
-        let mut problems: Vec<String> = Vec::new();
-        if self.settings.update_wallpaper {
-            if !system::set_wallpaper(&photo.path) {
-                problems.push("桌面壁纸设置失败".to_string());
-            } else {
-                photo::track_download(&photo.download_location, &self.settings.access_key);
-            }
+    /// 主界面左下角的壁纸信息区：标题、摄影师、当前壁纸分辨率、适配比例。
+    /// 分辨率和适配比例从设置页挪到这里，看壁纸时一眼能看到。
+    fn draw_status(&self, ctx: &egui::Context) {
+        if self.status_title.is_empty() && self.settings.last_width == 0 {
+            return;
         }
-        if self.settings.update_lock {
-            system::set_lock_screen_async(&photo.path);
-        }
-
-        self.settings.previous_file = self.settings.current_file.clone();
-        self.settings.current_file = photo.path.to_string_lossy().to_string();
-        self.settings.last_update = now_secs();
-        self.settings.last_title = photo.title.clone();
-        self.settings.last_photographer = photo.photographer.clone();
-        self.settings.last_source = photo.source.clone();
-        self.settings.last_width = photo.width;
-        self.settings.last_height = photo.height;
-        self.settings.save();
-
-        photo::cleanup_old(&self.settings);
-
-        self.status_title = photo.title;
-        self.status_meta = format!("摄影师：{}", photo.photographer);
-        self.source_url = photo.source;
-
-        if !problems.is_empty() {
-            self.show_message(problems.join("；"));
-        } else if photo.fallback {
-            self.show_message("当前为随机图库，填入密钥后可用关键词筛选");
-        } else if self.settings.notify {
-            self.show_message("壁纸已更新");
-        }
+        const W: f32 = 300.0;
+        let resolution = if self.settings.last_width > 0 {
+            format!("{} × {}", self.settings.last_width, self.settings.last_height)
+        } else {
+            "尚未获取".to_string()
+        };
+        let ratio = self.screen_desc.clone();
+        Area::new(egui::Id::new("status_info"))
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(14.0, -14.0))
+            .fade_in(false)
+            .show(ctx, |ui| {
+                ui.set_width(W);
+                egui::Frame::new()
+                    // 所有浮窗统一：同一透明度、边框与阴影，只有圆角按元素区分。
+                    .fill(theme::glass(theme::GLASS_ALPHA))
+                    .corner_radius(12.0)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::glass_border()))
+                    .shadow(theme::float_shadow())
+                    .inner_margin(egui::Margin::symmetric(14, 11))
+                    .show(ui, |ui| {
+                        ui.set_width(W - 28.0);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(if self.status_title.is_empty() {
+                                        "正在加载壁纸…"
+                                    } else {
+                                        self.status_title.as_str()
+                                    })
+                                    .color(theme::TEXT)
+                                    .size(13.0),
+                                )
+                                .truncate(),
+                            );
+                            if !self.status_meta.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(self.status_meta.as_str())
+                                            .color(theme::TEXT_DIM)
+                                            .size(11.0),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                            // 细分隔线：把「谁拍的」与「尺寸 / 比例」分成两组，层次更清楚。
+                            ui.add_space(2.0);
+                            let (line_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 1.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().hline(
+                                line_rect.x_range(),
+                                line_rect.center().y,
+                                egui::Stroke::new(1.0_f32, theme::line(14)),
+                            );
+                            ui.add_space(2.0);
+                            egui::Grid::new("status_info_grid")
+                                .num_columns(2)
+                                .spacing(egui::vec2(10.0, 3.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("分辨率")
+                                            .size(10.5)
+                                            .color(theme::SUBTLE),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(resolution)
+                                                .size(11.0)
+                                                .color(theme::TEXT_2),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.end_row();
+                                    ui.label(
+                                        egui::RichText::new("适配比例")
+                                            .size(10.5)
+                                            .color(theme::SUBTLE),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(ratio)
+                                                .size(11.0)
+                                                .color(theme::TEXT_2),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.end_row();
+                                });
+                        });
+                    });
+            });
     }
 
     fn draw_toolbar(&mut self, ctx: &egui::Context) {
@@ -428,13 +634,8 @@ impl WanderApp {
                 egui::Frame::new()
                     .fill(theme::glass(theme::GLASS_ALPHA))
                     .corner_radius(12.0)
-                    .stroke(egui::Stroke::new(1.0_f32, theme::border()))
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 8],
-                        blur: 26,
-                        spread: 1,
-                        color: theme::shadow(),
-                    })
+                    .stroke(egui::Stroke::new(1.0_f32, theme::glass_border()))
+                    .shadow(theme::float_shadow())
                     .inner_margin(egui::Margin::symmetric(5, 5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -447,23 +648,10 @@ impl WanderApp {
                             let pause_icon = if paused { ToolIcon::Play } else { ToolIcon::Pause };
                             let pause_tip = if paused { "继续自动更换" } else { "暂停自动更换" };
                             if icon_button(ui, pause_icon, pause_tip, ICON, paused) {
-                                if paused {
-                                    let saved = self.settings.interval_before_pause;
-                                    self.settings.interval_minutes =
-                                        if saved > 0 { saved } else { 1440 };
-                                    self.settings.interval_before_pause = 0;
-                                } else {
-                                    self.settings.interval_before_pause = self.settings.interval_minutes;
-                                    self.settings.interval_minutes = 0;
-                                }
-                                self.settings.save();
-                                if let Some(t) = &self.tray {
-                                    t.set_pause_text(self.settings.interval_minutes == 0);
-                                }
-                                self.show_message(pause_tip);
+                                self.toggle_pause();
                             }
                             if icon_button(ui, ToolIcon::Next, "下一张", ICON, false) {
-                                self.request_new();
+                                self.next();
                             }
                             ui.add_space(4.0);
                             // 分隔线：把「换图」与「面板」两类动作分开。
@@ -521,13 +709,8 @@ impl WanderApp {
                     egui::Frame::new()
                         .fill(theme::glass(theme::GLASS_ALPHA))
                         .corner_radius(8.0)
-                        .stroke(egui::Stroke::new(1.0_f32, theme::line(30)))
-                        .shadow(egui::epaint::Shadow {
-                            offset: [0, 6],
-                            blur: 16,
-                            spread: 0,
-                            color: theme::shadow(),
-                        })
+                        .stroke(egui::Stroke::new(1.0_f32, theme::glass_border()))
+                        .shadow(theme::float_shadow())
                         .inner_margin(egui::Margin::symmetric(16, 11))
                         .show(ui, |ui| {
                             ui.set_width(W - 32.0);
@@ -543,15 +726,94 @@ impl WanderApp {
         }
     }
 
+    /// 启动后台读盘+解码的历史切换。
+    fn start_nav(&mut self, pos: usize, entry: HistoryEntry, message: &'static str) {
+        if self.nav_busy {
+            self.show_message("正在切换，请稍候…");
+            return;
+        }
+        self.nav_busy = true;
+        spawn_nav_load(
+            NavRequest {
+                pos,
+                entry,
+                message,
+            },
+            self.nav_tx.clone(),
+        );
+    }
+
+    /// 上一张：在浏览历史里向前移动一格；没有更早的历史才提示。
     fn previous(&mut self) {
-        let path = self.settings.previous_file.clone();
-        if path.is_empty() || !std::path::Path::new(&path).exists() {
+        let disk = self.store.snapshot();
+        if disk.history.is_empty() || disk.history_pos == 0 {
             self.show_message("没有上一张图片");
             return;
         }
-        if let Ok(bytes) = std::fs::read(&path) {
-            self.previous_snapshot = Some(self.settings.current_file.clone());
-            self.pending_previous = Some(bytes);
+        let mut idx = disk.history_pos - 1;
+        loop {
+            let Some(entry) = disk.history.get(idx).cloned() else {
+                self.show_message("没有上一张图片");
+                return;
+            };
+            if std::path::Path::new(&entry.path).exists() {
+                self.start_nav(idx, entry, "已切换回上一张");
+                return;
+            }
+            // 文件已被删：跳过这一条继续往前找。
+            if idx == 0 {
+                self.show_message("没有上一张图片");
+                return;
+            }
+            idx -= 1;
+        }
+    }
+
+    /// 下一张：还有前进历史就切到下一格；已经在最新一张才去获取新图。
+    fn next(&mut self) {
+        let disk = self.store.snapshot();
+        if disk.history.is_empty() || disk.history_pos + 1 >= disk.history.len() {
+            self.request_new();
+            return;
+        }
+        let mut idx = disk.history_pos + 1;
+        while idx < disk.history.len() {
+            let entry = disk.history[idx].clone();
+            if std::path::Path::new(&entry.path).exists() {
+                self.start_nav(idx, entry, "已切换到下一张");
+                return;
+            }
+            idx += 1;
+        }
+        // 后面的历史文件都被删了，视为已到最新：取一张新图。
+        self.request_new();
+    }
+
+    /// 切换暂停/继续（工具栏按钮与空格快捷键共用）。
+    fn toggle_pause(&mut self) {
+        let paused = self.settings.interval_minutes == 0;
+        let pause_tip = if paused { "继续自动更换" } else { "暂停自动更换" };
+        if paused {
+            let saved = self.settings.interval_before_pause;
+            self.settings.interval_minutes = if saved > 0 { saved } else { 1440 };
+            self.settings.interval_before_pause = 0;
+        } else {
+            self.settings.interval_before_pause = self.settings.interval_minutes;
+            self.settings.interval_minutes = 0;
+        }
+        let minutes = self.settings.interval_minutes;
+        let before = self.settings.interval_before_pause;
+        let (_, saved) = self.store.update(|s| {
+            s.interval_minutes = minutes;
+            s.interval_before_pause = before;
+        });
+        if let Some(t) = &self.tray {
+            t.set_pause_text(self.settings.interval_minutes == 0);
+        }
+        if saved {
+            self.show_message(pause_tip);
+        } else {
+            self.show_message("保存失败，请检查磁盘权限");
         }
     }
 
@@ -742,11 +1004,10 @@ impl WanderApp {
                     ui.set_width(col_w);
                     section(ui, "更换规则");
                     field_label(ui, "更新间隔");
-                    let interval_text = interval_label(self.settings.interval_minutes).to_string();
+                    let interval_text = interval_label(self.settings.interval_minutes);
                     let interval_open = self.open_combo.as_deref() == Some("interval");
                     let resp = combo_button(
                         ui,
-                        "interval",
                         &interval_text,
                         ui.available_width().min(COMBO_W),
                         interval_open,
@@ -755,22 +1016,28 @@ impl WanderApp {
                         self.toggle_combo("interval", resp.rect.left_bottom() + egui::vec2(0.0, 4.0));
                     }
                     ui.add_space(12.0);
-                    info_row(
+                    sunset_toggle(
                         ui,
-                        // 「分辨率」单独出现时容易被读成显示器分辨率，明确成「壁纸」。
-                        "当前壁纸分辨率",
-                        &if self.settings.last_width > 0 {
-                            format!("{} × {}", self.settings.last_width, self.settings.last_height)
-                        } else {
-                            "尚未获取".to_string()
-                        },
+                        &mut self.settings.use_system_proxy,
+                        "使用代理更新",
+                        Some("开启后：SOCKS 留空用系统代理，填了用 SOCKS。"),
                     );
-                    info_row(
-                        ui,
-                        "适配比例",
-                        &system::detect_screens()
-                            .map(|s| s.describe())
-                            .unwrap_or_else(|| "未检测到显示器".to_string()),
+                    ui.add_space(8.0);
+                    field_label(ui, "自定义 SOCKS 代理（可选）");
+                    ui.scope(|ui| {
+                        ui.set_max_width(col_w);
+                        sunset_text_edit(
+                            ui,
+                            "socks_proxy",
+                            &mut self.settings.socks_proxy,
+                            true,
+                            false,
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new("如 127.0.0.1:1080；留空使用系统代理。")
+                            .size(11.0)
+                            .color(theme::SUBTLE),
                     );
                 },
             );
@@ -804,7 +1071,10 @@ impl WanderApp {
             );
             if (scale - self.settings.resolution_scale).abs() > 0.001 {
                 self.settings.resolution_scale = scale;
-                self.settings.save();
+                let (_, saved) = self.store.update(|s| s.resolution_scale = scale);
+                if !saved {
+                    self.show_message("保存失败，请检查磁盘权限");
+                }
             }
             ui.add_space(4.0);
             ui.label(
@@ -825,7 +1095,6 @@ impl WanderApp {
             let res_open = self.open_combo.as_deref() == Some("resolution");
             let resp = combo_button(
                 ui,
-                "resolution",
                 &res_text,
                 ui.available_width().min(FIELD_MAX_W),
                 res_open,
@@ -990,9 +1259,31 @@ impl WanderApp {
 
     /// 保存全部设置并关闭面板（底部主按钮）。
     fn save_and_close(&mut self) {
-        self.settings.save_folder = std::path::PathBuf::from(&self.temp_save_folder);
-        let saved = self.settings.save();
+        let folder = match validate_save_folder(&self.temp_save_folder) {
+            Ok(folder) => folder,
+            Err(error) => {
+                self.show_message(error);
+                return;
+            }
+        };
+        let socks = self.settings.socks_proxy.trim().to_string();
+        if let Err(error) = photo::validate_socks_proxy(&socks) {
+            self.show_message(error);
+            return;
+        }
+        self.settings.socks_proxy = socks;
+        self.settings.save_folder = folder;
+        // 只合并用户可编辑字段；运行期/换图元数据字段（current_file、last_* 等）
+        // 保持 store 里的最新值，避免把后台换图结果覆盖回旧快照。
+        let draft = self.settings.clone();
+        let (_, saved) = self.store.update(|disk| disk.apply_editable_from(&draft));
         let startup_ok = system::set_startup(self.settings.run_at_startup);
+        if !startup_ok {
+            // 写入/删除快捷方式失败：回滚设置与面板开关，避免显示与实际不一致。
+            self.settings.run_at_startup = !self.settings.run_at_startup;
+            let actual = self.settings.run_at_startup;
+            let _ = self.store.update(|disk| disk.run_at_startup = actual);
+        }
         if let Some(t) = &self.tray {
             t.set_startup_text(self.settings.run_at_startup);
             t.set_pause_text(self.settings.interval_minutes == 0);
@@ -1000,12 +1291,14 @@ impl WanderApp {
         self.panel = Panel::None;
         if !saved {
             self.show_message("设置保存失败，请检查磁盘权限");
-        } else if self.settings.run_at_startup {
-            self.show_message(if startup_ok {
-                "设置已保存；开机自启已设置"
+        } else if !startup_ok {
+            self.show_message(if self.settings.run_at_startup {
+                "设置已保存；但关闭开机自启失败"
             } else {
                 "设置已保存；但开机自启设置失败"
             });
+        } else if self.settings.run_at_startup {
+            self.show_message("设置已保存；开机自启已设置");
         } else {
             self.show_message("设置已保存，已取消开机自启");
         }
@@ -1194,9 +1487,24 @@ impl WanderApp {
                             footer_surface(ui, footer_rect);
                             ui.add_space(16.0);
                             if footer_actions(ui, "应用设置", None).0 {
-                                self.settings.save();
+                                let search_terms = self.settings.search_terms.clone();
+                                let search_enabled = self.settings.search_enabled;
+                                let exclude_terms = self.settings.exclude_terms.clone();
+                                let exclude_enabled = self.settings.exclude_enabled;
+                                let content_filter = self.settings.content_filter;
+                                let (_, saved) = self.store.update(|s| {
+                                    s.search_terms = search_terms;
+                                    s.search_enabled = search_enabled;
+                                    s.exclude_terms = exclude_terms;
+                                    s.exclude_enabled = exclude_enabled;
+                                    s.content_filter = content_filter;
+                                });
                                 self.panel = Panel::None;
-                                self.show_message("筛选设置已保存");
+                                if saved {
+                                    self.show_message("筛选设置已保存");
+                                } else {
+                                    self.show_message("筛选设置保存失败，请检查磁盘权限");
+                                }
                             }
                         },
                     );
@@ -1214,6 +1522,7 @@ impl eframe::App for WanderApp {
         if self.start_in_tray {
             self.start_in_tray = false;
             self.window_visible = false;
+            self.visible_flag.store(false, Ordering::Release);
             system::hide_window();
         }
 
@@ -1233,6 +1542,7 @@ impl eframe::App for WanderApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.window_visible = false;
+            self.visible_flag.store(false, Ordering::Release);
             system::hide_window();
             self.show_message("已最小化到托盘，单击图标可重新打开");
         }
@@ -1243,34 +1553,87 @@ impl eframe::App for WanderApp {
             self.background_mode = Some(bg);
         }
 
-        // 窗口隐藏时保持较短的刷新间隔，让托盘菜单状态（暂停/自启）尽快同步。
-        // 每帧只是空渲染，占用极低，与之前 Poll 忙等的满核问题完全不同。
-        ctx.request_repaint_after(Duration::from_millis(if self.window_visible { 1000 } else { 300 }));
+        // 显示时每秒刷新一次；隐藏时不再定时轮询（后台事件会通过 wake_ui() 叫醒）。
+        if self.window_visible {
+            ctx.request_repaint_after(Duration::from_millis(1000));
+        }
 
-        while let Ok(result) = self.rx.try_recv() {
-            self.busy = false;
-            match result {
-                Ok((photo, pixels)) => self.apply_photo(photo, pixels, ctx),
-                Err(error) => self.show_message(format!("获取图片失败：{}", error)),
+        // 历史切换的后台读盘/解码结果：在 UI 线程只做纹理上传与状态更新。
+        while let Ok(done) = self.nav_rx.try_recv() {
+            self.nav_busy = false;
+            match done.result {
+                Ok(pixels) => {
+                    let path = std::path::Path::new(&done.entry.path);
+                    self.set_texture_pixels(ctx.clone(), pixels);
+                    self.texture_path = done.entry.path.clone();
+                    if self.settings.update_wallpaper {
+                        system::set_wallpaper(path);
+                    }
+                    if self.settings.update_lock {
+                        system::set_lock_screen_async(path);
+                    }
+                    self.status_title = if done.entry.title.is_empty() {
+                        "今日壁纸".to_string()
+                    } else {
+                        done.entry.title.clone()
+                    };
+                    let photographer = if done.entry.photographer.is_empty() {
+                        "未知摄影师".to_string()
+                    } else {
+                        done.entry.photographer.clone()
+                    };
+                    self.status_meta = format!("摄影师：{}", photographer);
+                    self.source_url = done.entry.source.clone();
+                    let pos = done.pos;
+                    let (_, saved) = self.store.update(|s| {
+                        s.history_pos = pos;
+                        s.sync_nav_fields();
+                    });
+                    let disk = self.store.snapshot();
+                    self.settings.sync_runtime_from(&disk);
+                    if saved {
+                        self.show_message(done.message);
+                    } else {
+                        self.show_message("已切换，但设置保存失败");
+                    }
+                }
+                Err(error) => self.show_message(format!("切换失败：{}", error)),
             }
         }
 
-        if let Some(bytes) = self.pending_previous.take() {
-            let path = self.settings.previous_file.clone();
-            self.set_texture(ctx.clone(), &bytes);
-            if self.settings.update_wallpaper {
-                system::set_wallpaper(std::path::Path::new(&path));
+        // 隐藏期间换图后补载的纹理结果 / 启动首张壁纸的后台解码结果。
+        while let Ok(done) = self.tex_rx.try_recv() {
+            self.tex_busy = false;
+            match done {
+                Ok((path, pixels)) => {
+                    // 只接受仍是当前壁纸的结果，避免慢加载把新换的图覆盖回旧图。
+                    if path == self.settings.current_file {
+                        self.set_texture_pixels(ctx.clone(), pixels);
+                        self.texture_path = path;
+                    }
+                }
+                Err(error) => {
+                    self.show_message(format!("壁纸加载失败：{}", error));
+                    if self.texture.is_none() {
+                        self.request_new();
+                    }
+                }
             }
-            if self.settings.update_lock {
-                system::set_lock_screen_async(std::path::Path::new(&path));
-            }
-            self.settings.current_file = path.clone();
-            self.settings.previous_file = self
-                .previous_snapshot
-                .take()
-                .unwrap_or(self.settings.current_file.clone());
-            self.settings.save();
-            self.show_message("已切换回上一张");
+        }
+
+        // 窗口隐藏时跳过所有绘制，避免对屏幕外窗口做整屏纹理渲染。
+        // 隐藏期间也不再定时轮询：托盘操作 / 换图完成 / 历史加载完成都会通过 wake_ui() 叫醒。
+        if !self.window_visible {
+            // 叫醒后处理完事件（如隐藏期间换图）再归还一次工作集，托盘驻留内存保持低位。
+            system::trim_working_set();
+            return;
+        }
+
+        if self.screen_checked_at.elapsed() >= Duration::from_secs(2) {
+            self.screen_checked_at = Instant::now();
+            self.screen_desc = system::detect_screens()
+                .map(|s| s.describe())
+                .unwrap_or_else(|| "未检测到显示器".to_string());
         }
 
         if self.panel != self.shown_panel {
@@ -1284,6 +1647,9 @@ impl eframe::App for WanderApp {
         if enter < 1.0 {
             ctx.request_repaint_after(Duration::from_millis(8));
         }
+
+        // 左下角壁纸信息区画在面板之前，保证设置/筛选面板浮在它上面。
+        self.draw_status(ctx);
 
         if self.panel == Panel::Settings {
             self.draw_settings_panel(ctx, enter);
@@ -1302,7 +1668,7 @@ impl eframe::App for WanderApp {
                     let image = egui::Image::new((texture.id(), target)).sense(egui::Sense::click());
                     let image_rect = egui::Rect::from_center_size(rect.center(), target);
                     if ui.put(image_rect, image).clicked() {
-                        self.request_new();
+                        self.next();
                     }
                 } else {
                     ui.centered_and_justified(|ui| {
@@ -1351,13 +1717,34 @@ const INTERVALS: &[(u64, &str)] = &[
     (10080, "1 周"),
 ];
 
-/// 根据分钟数取显示文字。
-fn interval_label(minutes: u64) -> &'static str {
+/// 根据分钟数取显示文字；列表外的值显示为「自定义（N 分钟）」。
+fn interval_label(minutes: u64) -> String {
     INTERVALS
         .iter()
         .find(|(v, _)| *v == minutes)
-        .map(|(_, s)| *s)
-        .unwrap_or("1 天")
+        .map(|(_, s)| (*s).to_string())
+        .unwrap_or_else(|| format!("自定义（{} 分钟）", minutes))
+}
+
+/// 校验保存位置：非空、可创建、确实是目录且可写（写一个探针文件再删除）。
+fn validate_save_folder(raw: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("保存位置不能为空".into());
+    }
+    let path = std::path::PathBuf::from(trimmed);
+    std::fs::create_dir_all(&path).map_err(|e| format!("无法创建保存目录：{}", e))?;
+    if !path.is_dir() {
+        return Err("保存位置不是文件夹".into());
+    }
+    let probe = path.join(format!(".wanderwall-write-test-{}", std::process::id()));
+    match std::fs::write(&probe, b"") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(path)
+        }
+        Err(e) => Err(format!("保存位置不可写：{}", e)),
+    }
 }
 
 // —— monk-ui 工具风：中性近黑色阶 + 日落橙强调 ——
@@ -1373,14 +1760,8 @@ mod theme {
     // 边框：叠在表面上的白色半透明，不写死灰色（换底色时自动跟随）
     pub const BORDER_STRONG: Color32 = Color32::from_rgb(38, 43, 54);
 
-    /// 卡片 / 输入框的 1px 细边框。
-    pub fn border() -> Color32 {
-        line(22)
-    }
-
-    /// 控件（卡片/下拉框/输入框/分段控件）的边框：比面板边框亮一档。
-    /// 控件底现在是半透明白叠加（`field()`），若还沿用面板的 `line(22)`，
-    /// 边框只比填充亮 4 级，半透明底下边界就糊了 —— 控件必须自己划出轮廓。
+    /// 控件（卡片/下拉框/输入框/分段控件）的边框：比浮窗边框亮一档。
+    /// 控件底是半透明白叠加（`field()`），若沿用浮窗的 `line(24)`，半透明底下边界就糊了 —— 控件必须自己划出轮廓。
     pub fn field_line() -> Color32 {
         line(34)
     }
@@ -1423,17 +1804,30 @@ mod theme {
         Color32::from_rgba_premultiplied(a, a, a, a)
     }
 
-    /// 磨砂面板的不透明度：67%，即壁纸透出 1/3。
-    /// 之前一度写到 218（85%），壁纸只剩 15%，看上去就是一块实心黑 —— 磨砂感全没了。
-    /// 可调范围：150（透出 41%，亮壁纸下文字开始吃力）～200（透出 22%，偏实）。
-    pub const GLASS_ALPHA: u8 = 170;
+    /// 所有浮窗（面板 / 工具栏 / 提示条 / 下拉弹层 / 左下角信息卡）统一的不透明度：55%。
+    /// 照左下角信息卡取值；想要更实就调大（如 170），更透就调小（如 120）。
+    pub const GLASS_ALPHA: u8 = 140;
 
-    /// 投影色。epaint 的阴影是一块**实心矩形**垫在面板填充的下层，模糊只作用在
+    /// 浮窗统一的细边框：白色 α24。
+    pub fn glass_border() -> Color32 {
+        line(24)
+    }
+
+    /// 浮窗统一的阴影。epaint 的阴影是一块**实心矩形**垫在面板填充的下层，模糊只作用在
     /// 边缘半个 blur 宽度上——正下方那一片始终是完整的黑。所以阴影 alpha 必须很浅，
-    /// 否则它会透过半透明面板把壁纸整个压掉：面板 170 + 阴影 130 时，
-    /// 亮壁纸合成亮度只剩 42，跟不透明没区别；阴影取 45 才有 64。
+    /// 否则它会透过半透明面板把壁纸整个压掉。
+    pub fn float_shadow() -> eframe::egui::epaint::Shadow {
+        eframe::egui::epaint::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: shadow(),
+        }
+    }
+
+    /// 投影色（浮窗统一 alpha 38）。
     pub fn shadow() -> Color32 {
-        Color32::from_rgba_premultiplied(0, 0, 0, 45)
+        Color32::from_rgba_premultiplied(0, 0, 0, 38)
     }
 
     /// 卡片 / 下拉框 / 输入框的底色：**半透明白色叠加**，不是写死的近黑。
@@ -1482,47 +1876,15 @@ fn ease(t: f32) -> f32 {
     egui::emath::easing::cubic_out(t)
 }
 
-/// 浮动面板的统一外壳：不透明卡片 + 12px 圆角 + 细边框 + 投影。
-/// 壁纸内容完全不可预测，面板必须实心，绝不能让壁纸透上来影响可读性。
+/// 浮动面板的统一外壳：半透明玻璃底 + 12px 圆角 + 细边框 + 投影。
+/// 透明度、边框、阴影与工具栏/提示条/信息卡统一，只有圆角按元素区分。
 fn panel_frame() -> egui::Frame {
     egui::Frame::new()
-        // 磨砂：半透明深色，壁纸轮廓透出来一点，文字对比度仍足够。
         .fill(theme::glass(theme::GLASS_ALPHA))
         .corner_radius(12.0)
-        .stroke(egui::Stroke::new(1.0_f32, theme::line(30)))
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 10],
-            blur: 30,
-            spread: 0,
-            color: theme::shadow(),
-        })
+        .stroke(egui::Stroke::new(1.0_f32, theme::glass_border()))
+        .shadow(theme::float_shadow())
         .inner_margin(egui::Margin::same(0))
-}
-
-/// 键值信息行：「当前壁纸分辨率 / 适配比例」这类只读行，标签灰、值浅色。
-/// 面板宽了之后值不必再按字符数硬截，交给 galley 按可用宽度省略。
-fn info_row(ui: &mut egui::Ui, key: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(key).size(11.5).color(theme::TEXT_DIM));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add(
-                egui::Label::new(egui::RichText::new(value).size(11.5).color(theme::TEXT_2))
-                    .truncate(),
-            );
-        });
-    });
-}
-
-/// 按字符数截断，超长补省略号（中文宽度差异大，用字符数而非像素，够用）。
-#[allow(dead_code)]
-fn elide(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        text.to_string()
-    } else {
-        let mut s: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-        s.push('…');
-        s
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1961,18 +2323,6 @@ fn settings_tabs(ui: &mut egui::Ui, tab: &mut SettingsTab) {
     });
 }
 
-/// 分组之间的细分隔线。
-/// 现在 `section()` 自带右侧延伸线，这里不再用 —— 保留是因为提醒改版时
-/// 「一组结束」这件事应该由 section 表达，而不是再插一条横线。
-#[allow(dead_code)]
-fn divider(ui: &mut egui::Ui) {
-    ui.add_space(14.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-    ui.painter()
-        .hline(rect.x_range(), rect.center().y, egui::Stroke::new(1.0_f32, theme::line(18)));
-    ui.add_space(14.0);
-}
-
 /// 统一的表单标签。
 fn field_label(ui: &mut egui::Ui, text: &str) {
     ui.add_space(2.0);
@@ -2192,7 +2542,7 @@ fn sunset_text_edit(
 }
 
 /// 自绘下拉按钮：28px 高、近黑底、细边框，展开时橙色描边。
-fn combo_button(ui: &mut egui::Ui, id: &str, label: &str, width: f32, open: bool) -> egui::Response {
+fn combo_button(ui: &mut egui::Ui, label: &str, width: f32, open: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
     // 悬停底色与边框都走缓动，和输入框、小按钮保持同一种反应速度。
     let hov = ui.ctx().animate_bool_with_time_and_easing(
@@ -2237,7 +2587,6 @@ fn combo_button(ui: &mut egui::Ui, id: &str, label: &str, width: f32, open: bool
         if open { theme::PRIMARY } else { theme::TEXT_DIM },
         egui::Stroke::NONE,
     ));
-    let _ = id;
     response
 }
 
@@ -2332,17 +2681,40 @@ fn window_icon() -> Option<egui::IconData> {
 
 fn main() -> eframe::Result<()> {
     let _instance_guard = match system::acquire_single_instance() {
-        Some(handle) => handle,
-        None => return Ok(()),
+        system::SingleInstance::Acquired(handle) => Some(handle),
+        system::SingleInstance::AlreadyRunning => {
+            log::info("已有实例在运行，本次启动退出");
+            return Ok(());
+        }
+        system::SingleInstance::Failed(error) => {
+            log::warn(&format!("单实例互斥体创建失败，继续启动：{}", error));
+            None
+        }
     };
 
     // 开机自启通过 --tray 参数静默运行：只显示托盘图标，不打开窗口。
     let start_in_tray = std::env::args().any(|arg| arg == "--tray");
+    log::info(&format!(
+        "启动 v{}（start_in_tray={}）",
+        env!("CARGO_PKG_VERSION"),
+        start_in_tray
+    ));
 
+    // 配置只加载一次，之后 UI 与后台服务共用同一个 SettingsStore。
+    let store = SettingsStore::load();
+    let settings = store.snapshot();
     // 自检开机启动项：exe 挪到别的文件夹后，启动项路径会自动修正；
-    // 设置里关闭但注册表残留时会自动删除。
-    let settings = Settings::load();
-    let _ = system::sync_startup_registry(settings.run_at_startup);
+    // 设置里关闭但快捷方式残留时会自动删除。
+    // 注意：自检失败（如权限受限/沙箱拦截）只记日志，绝不擅自把用户的「开机自启」设置改成关闭；
+    // 下次正常启动会再次尝试修复。用户在托盘/设置面板显式开关时若失败才回滚（有提示）。
+    let startup_ok = system::sync_startup_registry(settings.run_at_startup);
+    if !startup_ok {
+        if settings.run_at_startup {
+            log::warn("启动自检：开机自启快捷方式写入/修复失败，保留设置并在下次启动重试");
+        } else {
+            log::warn("启动自检：清理开机自启快捷方式失败");
+        }
+    }
 
     // 静默启动时窗口不会显示，update() 可能长期不运行，
     if start_in_tray {
@@ -2352,34 +2724,62 @@ fn main() -> eframe::Result<()> {
     // 托盘 + 后台服务在 eframe 启动前创建，独立于 UI 刷新循环。
     let tray = Tray::new(settings.interval_minutes == 0, settings.run_at_startup);
     let (service_tx, service_rx) = channel();
-    let window_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!start_in_tray));
+    // 后台换图据此判断窗口是否可见：隐藏/静默托盘期间不把整张解码图发给 UI。
+    let window_visible = Arc::new(AtomicBool::new(false));
     let (window_req_tx, window_req_rx) = channel::<()>();
+    let throttle = ManualThrottle::default();
 
-    if let Some((tray, tray_rx)) = tray {
-        let tray_control = tray.control_sender();
-        service::start(
-            tray_rx,
-            service_tx,
-            window_ready.clone(),
-            window_req_tx,
-            tray_control,
-        );
-
-        if start_in_tray {
-            // 静默启动：完全不创建窗口，只在托盘请求时才建窗口。
-            // 这样首帧不可能被 eframe 强制显示，也就没有任何启动闪烁。
-            //
-            if !pump_messages_until(&window_req_rx) {
-                return Ok(());
-            }
-            window_ready.store(true, std::sync::atomic::Ordering::Release);
-            // 建窗口后立即显示（托盘点击的语义就是「打开窗口」）。
-            return run_app(Some(tray), service_rx, true);
+    // 即使托盘创建失败也启动服务（用一对空通道占位），保证界面换图仍可用。
+    let (tray, tray_rx, tray_control) = match tray {
+        Some((tray, tray_rx)) => {
+            let control = tray.control_sender();
+            (Some(tray), tray_rx, control)
         }
-        // 正常启动（双击 exe）：直接显示最大化窗口。
-        return run_app(Some(tray), service_rx, true);
+        None => {
+            let (_unused_tx, unused_rx) = channel::<TrayCommand>();
+            let (control, _unused_control_rx) = channel::<TrayControl>();
+            (None, unused_rx, control)
+        }
+    };
+    let fetch_tx = service::start(
+        tray_rx,
+        service_tx,
+        window_visible.clone(),
+        window_req_tx,
+        tray_control,
+        store.clone(),
+        throttle.clone(),
+    );
+
+    if start_in_tray && tray.is_some() {
+        // 静默启动：完全不创建窗口，只在托盘请求时才建窗口。
+        // 这样首帧不可能被 eframe 强制显示，也就没有任何启动闪烁。
+        if !pump_messages_until(&window_req_rx) {
+            return Ok(());
+        }
+        // 丢弃静默期间积压的轻量事件；界面启动时会从磁盘加载当前壁纸。
+        while service_rx.try_recv().is_ok() {}
+        // 建窗口后立即显示（托盘点击的语义就是「打开窗口」）。
+        return run_app(
+            tray,
+            service_rx,
+            true,
+            store,
+            fetch_tx,
+            throttle,
+            window_visible,
+        );
     }
-    run_app(None, service_rx, !start_in_tray)
+    // 正常启动（双击 exe），或托盘创建失败时：直接显示最大化窗口。
+    run_app(
+        tray,
+        service_rx,
+        true,
+        store,
+        fetch_tx,
+        throttle,
+        window_visible,
+    )
 }
 
 /// 静默驻留：跑 Win32 消息循环（供托盘图标接收点击/菜单事件），
@@ -2411,6 +2811,10 @@ fn run_app(
     tray: Option<Tray>,
     service_rx: Receiver<ServiceEvent>,
     show_on_start: bool,
+    store: Arc<SettingsStore>,
+    fetch_tx: Sender<FetchJob>,
+    throttle: ManualThrottle,
+    visible_flag: Arc<AtomicBool>,
 ) -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default().with_title("随遇壁纸 - Wanderwall");
     if let Some(icon) = window_icon() {
@@ -2432,7 +2836,35 @@ fn run_app(
                 !show_on_start,
                 tray,
                 service_rx,
+                store,
+                fetch_tx,
+                throttle,
+                visible_flag,
             )))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interval_label_handles_unknown() {
+        assert_eq!(interval_label(1440), "1 天");
+        assert_eq!(interval_label(45), "自定义（45 分钟）");
+    }
+
+    #[test]
+    fn save_folder_validation() {
+        assert!(validate_save_folder("  ").is_err());
+        let dir = std::env::temp_dir().join(format!("ww-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(validate_save_folder(&dir.to_string_lossy()).is_ok());
+        assert!(dir.is_dir());
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(validate_save_folder(&file.to_string_lossy()).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

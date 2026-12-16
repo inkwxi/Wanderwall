@@ -24,7 +24,18 @@ pub enum TrayCommand {
 pub enum TrayControl {
     SetPaused(bool),
     SetStartup(bool),
-    Quit,
+    /// 请求移除托盘图标；托盘线程 drop 完图标后通过 ack 回执。
+    Quit { ack: Sender<()> },
+}
+
+/// 请求托盘线程移除图标并等待回执（最多等 timeout）。
+/// 退出进程前必须调用：否则 std::process::exit 会直接杀掉托盘线程，
+/// 图标来不及从托盘移除，残留到鼠标划过/资源管理器刷新。
+pub fn quit_and_wait(control: &Sender<TrayControl>, timeout: Duration) {
+    let (ack_tx, ack_rx) = channel();
+    if control.send(TrayControl::Quit { ack: ack_tx }).is_ok() {
+        let _ = ack_rx.recv_timeout(timeout);
+    }
 }
 
 /// 托盘句柄。所有方法都是向专用线程发命令，可安全跨线程调用。
@@ -68,9 +79,9 @@ impl Tray {
         let _ = self.control.send(TrayControl::SetStartup(checked));
     }
 
-    /// 退出前移除托盘图标（专用线程Drop），避免图标残留。
+    /// 退出前移除托盘图标（在托盘线程 Drop），并等待回执，避免图标残留。
     pub fn quit(&self) {
-        let _ = self.control.send(TrayControl::Quit);
+        quit_and_wait(&self.control, Duration::from_millis(800));
     }
 }
 
@@ -126,41 +137,55 @@ fn run_tray_thread(
     let (show_id, next_id, pause_id, startup_id, folder_id, quit_id) = ids;
 
     loop {
-        let mut command: Option<TrayCommand> = None;
+        let mut disconnected = false;
 
-        if let Ok(event) = TrayIconEvent::receiver().try_recv() {
+        // P2-11：每轮排空所有事件，而不是每条队列只取一条（连续操作时不再排队延迟）。
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
             } = event
             {
-                command = Some(TrayCommand::ToggleWindow);
+                if command_tx.send(TrayCommand::ToggleWindow).is_err() {
+                    disconnected = true;
+                    break;
+                }
             }
         }
+        if disconnected {
+            break;
+        }
 
-        if command.is_none() {
-            if let Ok(event) = MenuEvent::receiver().try_recv() {
-                command = if event.id == show_id {
-                    Some(TrayCommand::ToggleWindow)
-                } else if event.id == next_id {
-                    Some(TrayCommand::Next)
-                } else if event.id == pause_id {
-                    Some(TrayCommand::TogglePause)
-                } else if event.id == startup_id {
-                    Some(TrayCommand::ToggleStartup)
-                } else if event.id == folder_id {
-                    Some(TrayCommand::OpenFolder)
-                } else if event.id == quit_id {
-                    Some(TrayCommand::Quit)
-                } else {
-                    None
-                };
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            let command = if event.id == show_id {
+                Some(TrayCommand::ToggleWindow)
+            } else if event.id == next_id {
+                Some(TrayCommand::Next)
+            } else if event.id == pause_id {
+                Some(TrayCommand::TogglePause)
+            } else if event.id == startup_id {
+                Some(TrayCommand::ToggleStartup)
+            } else if event.id == folder_id {
+                Some(TrayCommand::OpenFolder)
+            } else if event.id == quit_id {
+                Some(TrayCommand::Quit)
+            } else {
+                None
+            };
+            if let Some(command) = command {
+                if command_tx.send(command).is_err() {
+                    disconnected = true;
+                    break;
+                }
             }
+        }
+        if disconnected {
+            break;
         }
 
         // 处理 UI 线程发来的控制命令：菜单文字更新与退出都在本线程执行。
-        if let Ok(control) = control_rx.try_recv() {
+        while let Ok(control) = control_rx.try_recv() {
             match control {
                 TrayControl::SetPaused(p) => {
                     let _ = pause.set_text(if p { "继续自动更换" } else { "暂停自动更换" });
@@ -172,17 +197,12 @@ fn run_tray_thread(
                         "开机自动启动"
                     });
                 }
-                TrayControl::Quit => {
+                TrayControl::Quit { ack } => {
                     // 本线程创建的图标在本线程 Drop，确保立即从托盘移除。
                     drop(tray_icon);
+                    let _ = ack.send(());
                     return;
                 }
-            }
-        }
-
-        if let Some(command) = command {
-            if command_tx.send(command).is_err() {
-                break;
             }
         }
 

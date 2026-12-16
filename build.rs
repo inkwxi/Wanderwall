@@ -42,6 +42,9 @@ fn main() {
 
     match status {
         Some(_) => println!("cargo:rustc-link-arg={}", obj.display()),
-        None => println!("cargo:warning=windres 未能编译图标资源，exe 文件图标将保持默认"),
+        // 找不到 windres 时直接失败，避免静默产出没有图标的 exe。
+        None => panic!(
+            "未能找到 windres 编译图标资源；请把 mingw/w64devkit 的 bin 目录加入 PATH（需要 windres.exe）"
+        ),
     }
 }

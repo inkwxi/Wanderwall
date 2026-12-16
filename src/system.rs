@@ -11,17 +11,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
 };
 
-/// 单实例检测：命名互斥体。返回 Some(句柄) 表示本进程是唯一实例；
-pub fn acquire_single_instance() -> Option<HANDLE> {
+/// 单实例检测结果：区分「成功拿到互斥体」「已有实例」「创建失败」。
+pub enum SingleInstance {
+    Acquired(HANDLE),
+    AlreadyRunning,
+    Failed(String),
+}
+
+/// 单实例检测：命名互斥体。
+pub fn acquire_single_instance() -> SingleInstance {
     let name = HSTRING::from("Wanderwall_SingleInstance_Mutex_7b3f");
     unsafe {
-        let handle = CreateMutexW(None, true, &name).ok()?;
+        let handle = match CreateMutexW(None, true, &name) {
+            Ok(handle) => handle,
+            Err(e) => return SingleInstance::Failed(e.to_string()),
+        };
         // ERROR_ALREADY_EXISTS (183) 表示互斥体已存在 → 已有实例。
         if windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
             let _ = windows::Win32::Foundation::CloseHandle(handle);
-            return None;
+            return SingleInstance::AlreadyRunning;
         }
-        Some(handle)
+        SingleInstance::Acquired(handle)
     }
 }
 
@@ -244,7 +254,17 @@ pub fn hide_window() -> bool {
     }
     WINDOW_SHOWN.store(false, std::sync::atomic::Ordering::Release);
     set_background_priority(true);
+    trim_working_set();
     false
+}
+
+/// 让系统回收本进程的工作集（任务管理器里的「内存」会明显下降）。
+/// 只在窗口隐藏后 / 隐藏期间换完图后调用：把暂时不用的页面换出，重新显示时再按需换入。
+pub fn trim_working_set() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }
 
 pub fn show_window() -> bool {
@@ -390,16 +410,29 @@ pub fn set_startup(enable: bool) -> bool {
     };
     let exe_w = wide(exe.as_os_str());
     let dir_w = exe.parent().map(|d| wide(d.as_os_str()));
-    let path_w = wide(path.as_os_str());
     let arg_w = wide(std::ffi::OsStr::new("--tray"));
+
+    /// COM 初始化守卫：无论正常返回还是提前 return，离开作用域都会 CoUninitialize。
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            }
+        }
+    }
 
     unsafe {
         // COM 初始化（本线程），创建 ShellLink 对象。
-        let _com = windows::Win32::System::Com::CoInitializeEx(
-            None,
-            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-        )
-        .ok();
+        let _com = ComGuard(
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+            .is_ok(),
+        );
         let link: IShellLinkW = match CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) {
             Ok(l) => l,
             Err(_) => return false,
@@ -417,9 +450,23 @@ pub fn set_startup(enable: bool) -> bool {
             Ok(f) => f,
             Err(_) => return false,
         };
-        let ok = file.Save(windows::core::PCWSTR(path_w.as_ptr()), true).is_ok();
-        drop(_com);
-        ok
+        // 先写临时文件再替换：直接覆盖已存在的 .lnk 时 Save 在部分环境下会失败
+        // （启动自检每次都会重写快捷方式以跟随 exe 移动，必须能稳定覆盖旧文件）。
+        let tmp = path.with_extension("lnk.tmp");
+        let tmp_w = wide(tmp.as_os_str());
+        if let Err(e) = file.Save(windows::core::PCWSTR(tmp_w.as_ptr()), true) {
+            crate::log::warn(&format!("开机自启快捷方式写入失败：{}", e));
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        match std::fs::rename(&tmp, &path) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::log::warn(&format!("开机自启快捷方式替换失败：{}", e));
+                let _ = std::fs::remove_file(&tmp);
+                false
+            }
+        }
     }
 }
 

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub const RESOLUTIONS: &[&str] = &[
     "1920x1080", // 16:9  FHD
@@ -53,7 +55,28 @@ pub fn random_index(len: usize) -> usize {
     (v % len as u64) as usize
 }
 
+/// 浏览历史中的一张壁纸：路径 + 展示所需的元信息。
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct HistoryEntry {
+    pub path: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub photographer: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+}
+
+/// 浏览历史上限：只保留最近 10 张（当前 + 往前最多 9 张），更老的从历史里丢弃。
+/// 历史里的图片会被 cleanup_old 保护，限制数量避免占用过多磁盘。
+const MAX_HISTORY: usize = 10;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
 pub struct Settings {
     pub access_key: String,
     pub save_folder: PathBuf,
@@ -89,6 +112,13 @@ pub struct Settings {
     pub last_height: u32,
     #[serde(default)]
     pub content_filter: bool,
+    /// 是否使用代理更新：开启时自定义 SOCKS 留空则走系统代理、填了则走 SOCKS；关闭则直连。
+    /// （字段名沿用 use_system_proxy，兼容已保存的配置。）
+    #[serde(default = "default_true")]
+    pub use_system_proxy: bool,
+    /// 自定义 SOCKS 代理（`host:port` 或 `socks5://host:port`），留空表示不使用。
+    #[serde(default)]
+    pub socks_proxy: String,
     pub run_at_startup: bool,
     pub last_update: u64,
     pub current_file: String,
@@ -99,6 +129,12 @@ pub struct Settings {
     pub last_photographer: String,
     #[serde(default)]
     pub last_source: String,
+    /// 浏览历史（旧 → 新）。上一张 / 下一张在历史里前后移动；在最新一张再点下一张才取新图。
+    #[serde(default)]
+    pub history: Vec<HistoryEntry>,
+    /// 当前查看的是 history 中的哪一项。
+    #[serde(default)]
+    pub history_pos: usize,
     /// 是否只保留最近 N 张壁纸。
     #[serde(default = "default_true")]
     pub keep_recent_enabled: bool,
@@ -130,6 +166,8 @@ impl Default for Settings {
             last_width: 0,
             last_height: 0,
             content_filter: false,
+            use_system_proxy: true,
+            socks_proxy: String::new(),
             run_at_startup: false,
             last_update: 0,
             current_file: String::new(),
@@ -137,6 +175,8 @@ impl Default for Settings {
             last_title: String::new(),
             last_photographer: String::new(),
             last_source: String::new(),
+            history: Vec::new(),
+            history_pos: 0,
             keep_recent_enabled: true,
             keep_recent_count: 50,
         }
@@ -154,6 +194,20 @@ fn config_path() -> PathBuf {
 impl Settings {
     pub fn load() -> Self {
         let path = config_path();
+        // 清理上次异常退出（断电/崩溃）留下的临时配置与旧版 settings.json.tmp。
+        if let Some(dir) = path.parent() {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.filter_map(|e| e.ok()) {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    let is_tmp = (name.starts_with("settings.") && name.ends_with(".tmp"))
+                        || name == "settings.json.tmp";
+                    if is_tmp {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
         if !path.exists() {
             return Self::default();
         }
@@ -183,7 +237,15 @@ impl Settings {
         let Ok(text) = serde_json::to_string_pretty(self) else {
             return false;
         };
-        let tmp = path.with_extension("json.tmp");
+        // 临时文件名带 pid + 递增序号：即便未来有人绕过 SettingsStore 直接调用，
+        // 也不会两个写者共用同一个 .tmp 互相截断/交错写。
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(
+            "settings.{}.{}.tmp",
+            std::process::id(),
+            seq
+        ));
         // 写 + fsync：不 sync 就 rename，断电后可能 rename 出一个空配置。
         {
             use std::io::Write;
@@ -230,6 +292,140 @@ impl Settings {
         }
         (2560, 1440)
     }
+
+    /// 把 UI 草稿里「用户可编辑」的字段合并进当前配置。
+    /// 运行期/换图元数据字段（current_file、previous_file、last_update、last_*、last_width/height）
+    /// 保持磁盘上的最新值，避免 UI 的旧快照把后台换图结果覆盖回去。
+    pub fn apply_editable_from(&mut self, draft: &Settings) {
+        self.access_key = draft.access_key.clone();
+        self.save_folder = draft.save_folder.clone();
+        self.update_lock = draft.update_lock;
+        self.update_wallpaper = draft.update_wallpaper;
+        self.notify = draft.notify;
+        // interval_minutes / interval_before_pause 由下拉框与暂停按钮即时保存，
+        // 这里不覆盖——避免与托盘菜单切换暂停的并发操作互相回退。
+        self.search_terms = draft.search_terms.clone();
+        self.search_enabled = draft.search_enabled;
+        self.exclude_terms = draft.exclude_terms.clone();
+        self.exclude_enabled = draft.exclude_enabled;
+        self.resolution = draft.resolution.clone();
+        self.resolutions = draft.resolutions.clone();
+        self.auto_resolution = draft.auto_resolution;
+        self.cap_4k = draft.cap_4k;
+        self.resolution_scale = draft.resolution_scale;
+        self.content_filter = draft.content_filter;
+        self.use_system_proxy = draft.use_system_proxy;
+        self.socks_proxy = draft.socks_proxy.clone();
+        self.run_at_startup = draft.run_at_startup;
+        self.keep_recent_enabled = draft.keep_recent_enabled;
+        self.keep_recent_count = draft.keep_recent_count;
+    }
+
+    /// 旧配置升级：没有 history 但已有 current_file 时，把它补成第一条历史。
+    pub fn ensure_history(&mut self) {
+        if self.history.is_empty() && !self.current_file.is_empty() {
+            self.history.push(HistoryEntry {
+                path: self.current_file.clone(),
+                title: self.last_title.clone(),
+                photographer: self.last_photographer.clone(),
+                source: self.last_source.clone(),
+                width: self.last_width,
+                height: self.last_height,
+            });
+            self.history_pos = 0;
+        }
+        // 旧版本可能存了超过 10 条的 history：加载时顺手裁到上限。
+        while self.history.len() > MAX_HISTORY {
+            self.history.remove(0);
+            self.history_pos = self.history_pos.saturating_sub(1);
+        }
+        if self.history_pos >= self.history.len() {
+            self.history_pos = self.history.len().saturating_sub(1);
+        }
+    }
+
+    /// 把 history[history_pos] 的路径与元信息同步到 current_file / previous_file / last_*。
+    pub fn sync_nav_fields(&mut self) {
+        let Some(entry) = self.history.get(self.history_pos).cloned() else {
+            return;
+        };
+        self.current_file = entry.path;
+        self.previous_file = if self.history_pos > 0 {
+            self.history[self.history_pos - 1].path.clone()
+        } else {
+            String::new()
+        };
+        self.last_title = entry.title;
+        self.last_photographer = entry.photographer;
+        self.last_source = entry.source;
+        self.last_width = entry.width;
+        self.last_height = entry.height;
+    }
+
+    /// 新取到一张壁纸：丢弃当前位置之后的前进历史，把新图追加到末尾并设为当前。
+    pub fn push_history(&mut self, entry: HistoryEntry) {
+        if self.history.is_empty() {
+            self.history_pos = 0;
+        } else {
+            let keep = self.history_pos.min(self.history.len() - 1) + 1;
+            self.history.truncate(keep);
+        }
+        self.history.push(entry);
+        self.history_pos = self.history.len() - 1;
+        while self.history.len() > MAX_HISTORY {
+            self.history.remove(0);
+            self.history_pos = self.history_pos.saturating_sub(1);
+        }
+        self.sync_nav_fields();
+    }
+
+    /// 只同步后台换图会改动的运行期字段，不动用户正在编辑的设置项。
+    pub fn sync_runtime_from(&mut self, disk: &Settings) {
+        self.last_update = disk.last_update;
+        self.current_file = disk.current_file.clone();
+        self.previous_file = disk.previous_file.clone();
+        self.last_title = disk.last_title.clone();
+        self.last_photographer = disk.last_photographer.clone();
+        self.last_source = disk.last_source.clone();
+        self.last_width = disk.last_width;
+        self.last_height = disk.last_height;
+        self.history = disk.history.clone();
+        self.history_pos = disk.history_pos;
+    }
+}
+
+/// 进程内唯一的配置存储：UI 线程与后台服务线程都通过它读写，
+/// 所有「改字段 + 写盘」在同一把锁内完成，避免并发写 settings.json 互相覆盖。
+pub struct SettingsStore {
+    inner: Mutex<Settings>,
+}
+
+impl SettingsStore {
+    pub fn load() -> Arc<Self> {
+        let mut settings = Settings::load();
+        settings.ensure_history();
+        Arc::new(Self {
+            inner: Mutex::new(settings),
+        })
+    }
+
+    pub fn snapshot(&self) -> Settings {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 在锁内修改配置并原子写盘。返回 (闭包返回值, 是否保存成功)。
+    pub fn update<R>(&self, f: impl FnOnce(&mut Settings) -> R) -> (R, bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let result = f(&mut guard);
+        let saved = guard.save();
+        if !saved {
+            crate::log::warn("settings.json 保存失败（请检查 exe 目录权限/磁盘空间）");
+        }
+        (result, saved)
+    }
 }
 
 pub fn now_secs() -> u64 {
@@ -266,5 +462,57 @@ mod tests {
                 assert!(random_index(len) < len);
             }
         }
+    }
+
+    #[test]
+    fn missing_fields_fall_back_to_defaults() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.use_system_proxy);
+        assert_eq!(s.interval_minutes, 1440);
+        assert!(s.history.is_empty());
+    }
+
+    #[test]
+    fn history_push_truncates_forward() {
+        let mut s = Settings::default();
+        let entry = |name: &str| HistoryEntry {
+            path: name.into(),
+            ..Default::default()
+        };
+        s.push_history(entry("a"));
+        s.push_history(entry("b"));
+        s.push_history(entry("c"));
+        assert_eq!(s.history_pos, 2);
+        assert_eq!(s.current_file, "c");
+        assert_eq!(s.previous_file, "b");
+
+        // 回到 b 后再取到新图 d：c 被截断，历史变成 a, b, d。
+        s.history_pos = 1;
+        s.sync_nav_fields();
+        assert_eq!(s.current_file, "b");
+        s.push_history(entry("d"));
+        assert_eq!(s.history.len(), 3);
+        assert_eq!(s.history_pos, 2);
+        assert_eq!(s.current_file, "d");
+        assert_eq!(s.previous_file, "b");
+
+        // 超过上限时丢最旧的：只保留最近 10 张。
+        for i in 0..12 {
+            s.push_history(entry(&format!("h{}", i)));
+        }
+        assert_eq!(s.history.len(), MAX_HISTORY);
+        assert_eq!(s.history_pos, MAX_HISTORY - 1);
+        assert_eq!(s.current_file, "h11");
+        assert_eq!(s.previous_file, "h10");
+        assert_eq!(s.history.first().unwrap().path, "h2");
+
+        // 旧配置迁移：没有 history 时用 current_file 补第一条。
+        let mut old = Settings::default();
+        old.current_file = "x".into();
+        old.last_width = 3200;
+        old.ensure_history();
+        assert_eq!(old.history.len(), 1);
+        assert_eq!(old.history[0].path, "x");
+        assert_eq!(old.history[0].width, 3200);
     }
 }
